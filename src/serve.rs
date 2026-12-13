@@ -61,6 +61,26 @@ fn tools() -> Json {
             ],
             &["script", "out_dir"],
         ),
+        tool(
+            "patina_apply",
+            "Put Patina materials onto a .glb model's parts and write a textured .glb. Each material is projected from world X, Y and Z, blended by surface direction (no seams, real-metre scale, texture 'up' = world up) and baked into the part's own UVs with tangent-space normal maps. Parts need UVs. Reports texel density, UV problems and timings.",
+            vec![
+                ("model", st("Path of the input .glb.")),
+                ("out", st("Path of the textured .glb to write (default: <model>_patina.glb).")),
+                (
+                    "maps",
+                    Json::obj(vec![
+                        ("type", Json::Str("object".into())),
+                        ("description", Json::Str("Part name (node, mesh or material; \"*\" = every other part) -> Patina script text, or a path to a .pat file.".into())),
+                        ("additionalProperties", Json::obj(vec![("type", Json::Str("string".into()))])),
+                    ]),
+                ),
+                ("size", int("Baked texture size per part (default 1024).")),
+                ("material_size", int("Size the materials are evaluated at (default 1024).")),
+                ("fast", bl("Store textures uncompressed: faster, larger file (default false).")),
+            ],
+            &["model", "maps"],
+        ),
     ])
 }
 
@@ -114,7 +134,43 @@ fn call(name: &str, args: &Json, cache: &mut Cache) -> Result<(Vec<Json>, bool),
             }
             Ok((content, o.status != "OK"))
         }
-        _ => Err(format!("unknown tool '{name}' (tools: patina_spec, patina_check, patina_bake)")),
+        "patina_apply" => {
+            let model = PathBuf::from(s("model").ok_or("'model' is required")?);
+            let out = match s("out") {
+                Some(o) => PathBuf::from(o),
+                None => {
+                    let stem = model.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
+                    model.with_file_name(format!("{stem}_patina.glb"))
+                }
+            };
+            let mut maps = Vec::new();
+            match args.get("maps") {
+                Some(Json::Obj(pairs)) => {
+                    for (part, v) in pairs {
+                        let text = v.str().ok_or("each map value must be a string")?;
+                        let (src, label) = if text.trim_end().ends_with(".pat") && std::path::Path::new(text.trim()).is_file() {
+                            (std::fs::read_to_string(text.trim()).map_err(|e| e.to_string())?, text.trim().to_string())
+                        } else {
+                            (text.to_string(), format!("{part} script"))
+                        };
+                        maps.push(crate::apply::PartMap { part: part.clone(), src, label });
+                    }
+                }
+                _ => return Err("'maps' must be an object: {\"PartName\": \"script or file.pat\"}".into()),
+            }
+            let size = n("size").unwrap_or(1024.0);
+            let msize = n("material_size").unwrap_or(1024.0);
+            if !(16.0..=8192.0).contains(&size) || !(16.0..=8192.0).contains(&msize) {
+                return Err("sizes must be between 16 and 8192".into());
+            }
+            let job = crate::apply::ApplyJob { model, out: out.clone(), maps, size: size as usize, material_size: msize as usize, strict: true, compress: !b("fast").unwrap_or(false) };
+            cache.trim(engine::cache_budget());
+            match crate::apply::apply(&job, cache) {
+                Ok(r) => Ok((vec![text_content(r.json(&out))], false)),
+                Err(e) => Ok((vec![text_content(format!("{{\"ok\":false,\"error\":\"{}\"}}", engine::esc(&e)))], true)),
+            }
+        }
+        _ => Err(format!("unknown tool '{name}' (tools: patina_spec, patina_check, patina_bake, patina_apply)")),
     }
 }
 

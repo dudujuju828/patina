@@ -22,6 +22,8 @@ pub struct Evaluated {
     pub parse_ms: f64,
     pub eval_ms: f64,
     pub notes: Vec<String>,
+    /// Metres one texture covers (the script may set `tile`).
+    pub tile: f32,
 }
 
 fn prelude() -> Result<&'static [Stmt], String> {
@@ -75,6 +77,10 @@ fn evaluate_in(ctx: &mut Ctx, src: &str, size: usize) -> Result<Evaluated, Strin
         parse_ms,
         eval_ms: t1.elapsed().as_secs_f64() * 1000.0,
         notes,
+        tile: match ctx.get("tile") {
+            Some(Value::Num(t)) if *t > 0.0 => *t,
+            _ => 1.0,
+        },
     })
 }
 

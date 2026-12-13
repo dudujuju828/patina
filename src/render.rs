@@ -24,7 +24,7 @@ struct Light {
 }
 
 /// Bilinear, wrapping sample of an RGB or normal image at (u, v) in 0..1.
-fn sample3(f: &[[f32; 3]], n: usize, u: f32, v: f32) -> [f32; 3] {
+pub fn sample3(f: &[[f32; 3]], n: usize, u: f32, v: f32) -> [f32; 3] {
     let x = u * n as f32 - 0.5;
     let y = v * n as f32 - 0.5;
     let (x0, y0) = (x.floor(), y.floor());

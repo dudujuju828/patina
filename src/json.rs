@@ -17,6 +17,40 @@ impl Json {
             _ => None,
         }
     }
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Json> {
+        match self {
+            Json::Obj(v) => v.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    /// Set a key on an object (replacing it if present).
+    pub fn set(&mut self, key: &str, val: Json) {
+        if let Json::Obj(v) = self {
+            match v.iter_mut().find(|(k, _)| k == key) {
+                Some(e) => e.1 = val,
+                None => v.push((key.to_string(), val)),
+            }
+        }
+    }
+    pub fn arr(&self) -> &[Json] {
+        match self {
+            Json::Arr(v) => v,
+            _ => &[],
+        }
+    }
+    /// The array under `key`, created if missing.
+    pub fn arr_mut(&mut self, key: &str) -> &mut Vec<Json> {
+        if self.get(key).is_none() {
+            self.set(key, Json::Arr(vec![]));
+        }
+        match self.get_mut(key) {
+            Some(Json::Arr(v)) => v,
+            _ => panic!("'{key}' is not an array"),
+        }
+    }
+    pub fn obj(pairs: Vec<(&str, Json)>) -> Json {
+        Json::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
     pub fn str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),

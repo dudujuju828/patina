@@ -2,7 +2,8 @@
 
 1. Run `patina spec` once and keep it in context. It is the whole language.
 2. Start from a recipe (`patina prelude` shows them) rather than raw noise.
-3. Loop on `patina check file.pat --json`. It writes nothing and runs in about 0.1 s at 512 px.
+3. Loop on `patina check file.pat --json` (or the `patina_check` tool of `patina serve`, which keeps
+   unchanged steps between calls: an edit comes back in under 10 ms at 512 px). It writes nothing.
    - `"ok": false` with `"status": "REFUSED"` means a physical error: read `diagnostics` with
      `"severity": "error"` and fix those first.
    - `warn` diagnostics are about the material's kind (roughness, brightness, saturation, metal);
@@ -13,6 +14,11 @@
 4. When the numbers are right, run `patina eval file.pat --out DIR` and look at `DIR/preview.png`
    once: maps, then the material under two different lights. If it looks right under one light and
    wrong under the other, the colour has lighting painted into it or the roughness is off.
+
+5. To put materials on a model: `patina apply model.glb --map PartName=file.pat --json` (or the
+   `patina_apply` tool, where map values may be script text). Read `warnings`: overlapping UVs, UVs
+   outside 0..1, or a bake sharper than the material (raise `--material-size`). Parts need UVs; in
+   Sculta, end a part with `| unwrap()`.
 
 Conventions: sizes in recipes are metres; `tile` is the metres one texture covers (default 1, set with
 `--tile` or `tile = 2` in the script). Height 1.0 is 2% of the tile (2 cm on a 1 m tile) at
@@ -28,4 +34,9 @@ strict checks (nothing written).
   fail the strict checks).
 - New built-ins go in `BUILTINS` in `src/eval.rs` (drives argument checking and suggestions) and in
   `src/spec.txt`. New recipes go in `src/prelude.pat`, written in Patina.
+- The same script must give the same output hash with any thread count: per-pixel work goes through
+  `src/par.rs`, and reductions sort their partial results before joining.
+- Every built-in result is cached by a key built from its name and its inputs' keys (`src/eval.rs`);
+  a new built-in must depend only on its arguments and the size.
+- `patina bench examples/mossy_stone.pat` before and after any change that could cost time.
 - Record progress in `docs/status.md`.

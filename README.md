@@ -19,12 +19,12 @@ raking light. Top to bottom: `stone.pat`, `mossy_stone.pat`, `bark.pat`, `plaste
 ## Try it
 
 ```bash
-cargo build --release          # no dependencies; about 3 seconds
+cargo build --release          # no dependencies; a few seconds
 ./target/release/patina eval examples/mossy_stone.pat --out out/mossy
 ```
 
 ```
-OK [eval 60.0ms, check 29.4ms, write 157.8ms] 512px, tile 1m, output 'out'
+OK [eval 22.0ms, check 4.5ms, write 24.7ms] 512px, tile 1m, output 'out/mossy', hash aed30688e8450e5c
 kind=stone
 - color: L 67..112 mean 96 (sRGB)  sat<=0.53  valid 100.0%
 - rough: 0.72..0.86 mean 0.77
@@ -60,18 +60,89 @@ WARN [kind_saturation] moss is rarely this saturated (top 1% saturation 0.92, us
 nothing written (strict). Fix the ERROR lines, or pass --no-strict to write anyway.
 ```
 
+## Texture a model
+
+```bash
+patina apply tree.glb --map Trunk=bark.pat --map Canopy=leaves.pat
+```
+
+```
+OK [evaluate 57.6ms, bake 62.8ms, encode 40.2ms, write 11.4ms = 172.0ms] wrote tree_patina.glb
+- Canopy <- leaves.pat (foliage): 2014 triangles, 61% of the texture used, 132 px/m (material 1024 px/m)
+- Trunk <- bark.pat (bark): 4222 triangles, 54% of the texture used, 260 px/m (material 819 px/m)
+```
+
+![The same tree textured by one patina apply command (172 ms for both parts at 1024 px), rendered in Blender.](docs/images/tree_apply.jpg)
+
+Parts are matched by node, mesh or material name (`*` matches every other part). Each material is
+projected from world X, Y and Z and blended by which way the surface faces, then baked into the part's
+own UV layout:
+
+- no seams where the projections meet, and none along UV island edges (edges are padded 8 texels);
+- texture scale is in real metres whatever the UVs look like, and "up" in the texture is up in the
+  world, so bark fissures run up the trunk;
+- normal maps are converted into each part's tangent space, so they shade correctly in any glTF
+  viewer or engine. Geometry is never changed.
+
+It warns when UVs overlap or fall outside 0..1, and when the bake has more pixels per metre than the
+material (the result would look soft). A wrong part name is answered with the names the model has.
+
+## For agents: a resident server
+
+```bash
+claude mcp add patina -- /path/to/patina serve      # or any MCP client: command "patina", args ["serve"]
+```
+
+`patina serve` speaks the Model Context Protocol on stdin/stdout. Tools: `patina_spec`, `patina_check`
+(report plus the preview as an image, writes nothing), `patina_bake` and `patina_apply`. The server keeps
+every computed step between calls, keyed by its exact inputs, so an edit recomputes only the steps that
+the edited line feeds. Measured on `mossy_stone.pat` at 512 px (20-thread desktop, round trip including
+JSON):
+
+| Call | Round trip |
+|---|---|
+| First check | 22 ms |
+| Edit the moss colour, check again | 9 ms (4 of 42 steps recomputed) |
+| Edit the moss threshold | 8 ms |
+| Same script again | 4 ms |
+| The same, with the preview image returned | +11 ms |
+| Bake all maps at 1024 px | 170 ms |
+
+For a person editing by hand, `patina watch file.pat --out DIR` does the same on every save.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `patina eval FILE [--out DIR] [--size PX] [--tile M] [--json] [--no-strict] [--no-preview]` | Bake maps + preview, print the report |
+| `patina eval FILE [--out DIR] [--size PX] [--tile M] [--json] [--no-strict] [--no-preview] [--fast]` | Bake maps + preview, print the report |
 | `patina check FILE [--json]` | Report only, write nothing (the fast loop) |
-| `patina bench FILE` | Timings at 256, 512 and 1024 px |
+| `patina apply MODEL.glb --map PART=FILE [--map ...] [--out OUT.glb] [--size PX] [--material-size PX]` | Texture a model's parts |
+| `patina serve` | MCP server for agents, with the step cache |
+| `patina watch FILE [--out DIR]` | Re-run on every save, reusing unchanged steps |
+| `patina bench FILE` | Timings at 256, 512, 1024 and 2048 px |
 | `patina spec` | The whole language on one screen, for an agent's context |
 | `patina prelude` | The built-in recipes, which are written in Patina |
 
 `FILE` may be `-` to read from stdin. Outputs: `albedo.png` (sRGB), `roughness.png`, `metallic.png`,
-`height.png` (16-bit), `normal.png` (OpenGL, green up) and `preview.png`.
+`height.png` (16-bit), `normal.png` (OpenGL, green up) and `preview.png`. `--profile` lists time per
+step; `--fast` writes uncompressed PNGs (about 3x faster to write, much larger). Every run prints a hash
+of the output pixels: the same script gives the same hash on any machine and any number of threads.
+
+### Speed
+
+`patina bench examples/mossy_stone.pat`, best of 5 with an empty cache each run (so this is the cost of a
+script never seen before):
+
+| Size | Evaluate | Check | Write 6 PNGs |
+|---|---|---|---|
+| 256 px | 9 ms | 3 ms | 7 ms |
+| 512 px | 26 ms | 4 ms | 15 ms |
+| 1024 px | 70 ms | 5 ms | 42 ms |
+| 2048 px | 258 ms | 13 ms | 140 ms |
+
+All work is split across a persistent thread pool; results are bit-identical with any thread count
+(`PATINA_THREADS`, tested). The cache holds up to `PATINA_CACHE_MB` (default 2048) and drops what the
+last run did not use when full.
 
 ## The language in brief
 

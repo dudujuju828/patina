@@ -1,7 +1,9 @@
 //! patina: an AI-native procedural material language. Text in; PBR maps, a preview and a report out.
 
+mod apply;
 mod engine;
 mod eval;
+mod gltf;
 mod json;
 mod lexer;
 mod material;
@@ -24,7 +26,12 @@ const USAGE: &str = "patina 0.1.0: procedural PBR materials for AI agents
 USAGE:
   patina eval  <file.pat|-> [--out DIR] [--size PX] [--tile M] [--json] [--no-strict] [--no-preview]
   patina check <file.pat|-> [--size PX] [--tile M] [--json]     report only, write nothing
-  patina bench <file.pat|-> [--tile M]                           timings at 256, 512, 1024 px
+  patina apply <model.glb> --map PART=file.pat [--map ...] [--out out.glb] [--size PX] [--material-size PX]
+                                                                  put materials on a model's parts (by node,
+                                                                  mesh or material name; * = the rest)
+  patina watch <file.pat> [--out DIR]                             re-run on every save, reusing unchanged steps
+  patina serve                                                    MCP server for agents (stdin/stdout)
+  patina bench <file.pat|-> [--tile M]                           timings at 256 to 2048 px
   patina spec                                                     the whole language on one screen
   patina prelude                                                  the built-in recipes (stone, moss, bark...)
 
@@ -43,20 +50,30 @@ struct Opts {
     preview: bool,
     profile: bool,
     compress: bool,
+    maps: Vec<String>,
+    material_size: Option<usize>,
+    out_set: bool,
+    size_set: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".into());
-    let mut o = Opts { cmd, file: None, out: PathBuf::from("out"), size: 512, tile: 1.0, json: false, strict: true, preview: true, profile: false, compress: true };
+    let mut o = Opts { cmd, file: None, out: PathBuf::from("out"), size: 512, tile: 1.0, json: false, strict: true, preview: true, profile: false, compress: true, maps: Vec::new(), material_size: None, out_set: false, size_set: false };
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--out" | "-o" => o.out = PathBuf::from(args.next().ok_or("--out needs a folder")?),
+            "--out" | "-o" => {
+                o.out = PathBuf::from(args.next().ok_or("--out needs a path")?);
+                o.out_set = true;
+            }
+            "--map" | "-m" => o.maps.push(args.next().ok_or("--map needs PART=script.pat")?),
+            "--material-size" => o.material_size = Some(args.next().ok_or("--material-size needs a number")?.parse().map_err(|_| "--material-size must be a whole number")?),
             "--size" => {
                 o.size = args.next().ok_or("--size needs a number")?.parse().map_err(|_| "--size must be a whole number of pixels")?;
                 if !(16..=8192).contains(&o.size) {
                     return Err("--size must be between 16 and 8192".into());
                 }
+                o.size_set = true;
             }
             "--tile" => o.tile = args.next().ok_or("--tile needs metres")?.parse().map_err(|_| "--tile must be a number of metres")?,
             "--json" => o.json = true,
@@ -144,6 +161,49 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::from(out.exit_code()))
         }
         "watch" => watch(&o),
+        "apply" => {
+            let model = PathBuf::from(o.file.clone().ok_or("apply needs a .glb model")?);
+            let mut maps = Vec::new();
+            for m in &o.maps {
+                let (part, file) = m.split_once('=').ok_or_else(|| format!("--map {m}: write it as PART=script.pat"))?;
+                let src = std::fs::read_to_string(file).map_err(|e| format!("--map {m}: can't read {file}: {e}"))?;
+                let label = std::path::Path::new(file).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+                maps.push(apply::PartMap { part: part.to_string(), src, label });
+            }
+            let out = if o.out_set {
+                o.out.clone()
+            } else {
+                let stem = model.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
+                model.with_file_name(format!("{stem}_patina.glb"))
+            };
+            let job = apply::ApplyJob {
+                model,
+                out: out.clone(),
+                maps,
+                size: if o.size_set { o.size } else { 1024 },
+                material_size: o.material_size.unwrap_or(1024),
+                strict: o.strict,
+                compress: o.compress,
+            };
+            match apply::apply(&job, &mut eval::Cache::default()) {
+                Ok(r) => {
+                    if o.json {
+                        println!("{}", r.json(&out));
+                    } else {
+                        print!("{}", r.text(&out));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    if o.json {
+                        println!("{{\"ok\":false,\"error\":\"{}\"}}", engine::esc(&e));
+                    } else {
+                        eprintln!("ERR: {e}");
+                    }
+                    Ok(ExitCode::from(if e.contains("refused") { 3 } else { 2 }))
+                }
+            }
+        }
         "serve" => serve::serve(),
         "bench" => {
             let src = read_source(&o.file)?;
