@@ -165,6 +165,7 @@ pub const BUILTINS: &[(&str, &[&str])] = &[
     ("crevice", &["width"]),
     ("near_ground", &["height"]),
     ("piece", &["seed"]),
+    ("sheltered", &["distance"]),
 ];
 
 /// Closest name by edit distance, for "did you mean" hints.
@@ -579,12 +580,13 @@ impl Ctx {
                     v => map1(&self.field(v, "f")?, &|x| op.apply(x)),
                 }
             }
-            "up" | "edge" | "crevice" | "near_ground" | "piece" => {
+            "up" | "edge" | "crevice" | "near_ground" | "piece" | "sheltered" => {
                 let (word, param, seed) = match name {
                     "up" => (Word::Up, 0.0, 0),
                     "edge" => (Word::Edge, num(0, 0.02)?.max(1e-4), 0),
                     "crevice" => (Word::Crevice, num(0, 0.02)?.max(1e-4), 0),
                     "near_ground" => (Word::NearGround, num(0, 0.3)?.max(1e-4), 0),
+                    "sheltered" => (Word::Sheltered, num(0, 0.3)?.clamp(1e-3, 100.0), 0),
                     _ => (Word::Piece, 0.0, num(0, 0.0)? as u32),
                 };
                 Value::Mask(Arc::new(Mask::Word(word, param, seed)))

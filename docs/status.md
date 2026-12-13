@@ -2,6 +2,23 @@
 
 Progress against [ideal.md](ideal.md). Newest first.
 
+## 0.4.0 — sheltered places (13 December 2026)
+
+![examples/old_bench.pat: moss where the solids of a bench meet.](images/bench_sheltered.jpg)
+
+- [x] **`sheltered(distance)`**: the share of the sky above each texel that the model blocks within
+      `distance` metres, from 32 fixed cosine-weighted rays against a BVH of every part (`src/bvh.rs`).
+      Rays are cast on a sparse grid spaced about distance/8 on the surface (spacing measured per part)
+      and blended to every texel from samples nearby that face the same way, so values never leak across
+      UV seams. On the bench: about 40 ms a part at 1024 px.
+- [x] Fixes the gap left in 0.3: moss can now find where separate solids touch (leg tops under a seat).
+- [x] Bake speed back to 0.2 levels with the words in place (bilinear taps shared by every map of a
+      material): 191 ms against 193 ms for the bench at 2048 px, same bytes out.
+- [x] `examples/old_bench.pat`; tests for rays, corners against open ground, and a lone box never being
+      sheltered; the fuzzers include the word.
+- Not yet: curvature on smooth meshes; per-texel ray caching across runs (the BVH and rays are rebuilt
+  every apply).
+
 ## 0.3.0 — materials that know the shape (13 December 2026)
 
 ![A garden bench textured with examples/wood_bench.pat.](images/bench_shape_aware.jpg)

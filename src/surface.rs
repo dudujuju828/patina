@@ -22,6 +22,9 @@ pub enum Word {
     NearGround,
     /// One random value per separate piece of the part (each board of a bench, each stone).
     Piece,
+    /// How enclosed the surface is: the share of the open sky above it that other surfaces (of any part
+    /// of the model) block within `distance` metres. 1 deep in a corner or under a seat, 0 in the open.
+    Sheltered,
 }
 
 impl Word {
@@ -32,6 +35,7 @@ impl Word {
             Word::Crevice => "crevice",
             Word::NearGround => "near_ground",
             Word::Piece => "piece",
+            Word::Sheltered => "sheltered",
         }
     }
 
@@ -149,6 +153,28 @@ impl Mask {
         }
     }
 
+    /// Every distinct (word, parameter) the mask uses.
+    pub fn uses(&self, out: &mut Vec<(Word, f32)>) {
+        match self {
+            Mask::Word(w, p, _) => {
+                if !out.iter().any(|(a, b)| a == w && b.to_bits() == p.to_bits()) {
+                    out.push((*w, *p))
+                }
+            }
+            Mask::Bin(_, a, b) | Mask::Max(a, b) | Mask::Min(a, b) => {
+                a.uses(out);
+                b.uses(out);
+            }
+            Mask::Map(_, a) => a.uses(out),
+            Mask::Mix(a, b, t) => {
+                a.uses(out);
+                b.uses(out);
+                t.uses(out);
+            }
+            _ => {}
+        }
+    }
+
     pub fn words(&self, out: &mut Vec<Word>) {
         match self {
             Mask::Word(w, ..) => {
@@ -185,6 +211,21 @@ impl MatNode {
             MatNode::Tile(m) => m.kind.clone(),
             MatNode::Layer { base, .. } => base.kind(),
             MatNode::Wet { m, .. } => m.kind(),
+        }
+    }
+
+    pub fn uses(&self, out: &mut Vec<(Word, f32)>) {
+        match self {
+            MatNode::Tile(_) => {}
+            MatNode::Layer { base, top, mask } => {
+                base.uses(out);
+                top.uses(out);
+                mask.uses(out);
+            }
+            MatNode::Wet { m, amount } => {
+                m.uses(out);
+                amount.uses(out);
+            }
         }
     }
 

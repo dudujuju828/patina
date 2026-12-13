@@ -17,7 +17,7 @@ use crate::json::Json;
 use crate::material::{self, Material};
 use crate::noise::sample;
 use crate::surface::{Mask, MatNode, Point, Word};
-use crate::{par, png, render, report};
+use crate::{par, png, report};
 
 pub struct PartMap {
     /// Node, mesh or material name to match; "*" matches every part not matched otherwise.
@@ -183,6 +183,8 @@ struct Shader {
     /// Kind of the top material of each layer, by slot.
     slots: Vec<String>,
     words: Vec<Word>,
+    /// Distances sheltered() is asked for.
+    shelter: Vec<f32>,
     tile: f32,
     pieces: bool,
     /// The flat stand-in, for kind and texel-density reports.
@@ -231,7 +233,10 @@ impl Shader {
         let root = build(&tree, &mut leaves, &mut slots, n);
         let mut words = Vec::new();
         tree.words(&mut words);
-        Shader { label: label.to_string(), leaves, root, slots, words, tile: ev.tile, pieces: ev.project == "pieces", flat: ev.mat.clone() }
+        let mut uses = Vec::new();
+        tree.uses(&mut uses);
+        let shelter = uses.iter().filter(|u| u.0 == Word::Sheltered).map(|u| u.1).collect();
+        Shader { label: label.to_string(), leaves, root, slots, words, shelter, tile: ev.tile, pieces: ev.project == "pieces", flat: ev.mat.clone() }
     }
 }
 
@@ -254,6 +259,8 @@ struct Texel<'a> {
     tri: usize,
     piece: u32,
     s: usize,
+    /// Index of the texel, for maps worked out per texel (sheltered).
+    o: usize,
     geo: &'a Geo,
 }
 
@@ -276,6 +283,7 @@ impl Point for Texel<'_> {
         match w {
             Word::Up => self.wn[1].max(0.0),
             Word::NearGround => smooth_fall(self.wp[1] - self.geo.ymin),
+            Word::Sheltered => self.geo.shelter.iter().find(|m| m.0 == param.to_bits()).map_or(0.0, |m| m.1[self.o]),
             Word::Piece => (crate::eval::mix(crate::eval::mix(77, self.piece as u64), seed as u64) >> 40) as f32 / (1u64 << 24) as f32,
             Word::Edge | Word::Crevice => {
                 let want_convex = w == Word::Edge;
@@ -304,6 +312,43 @@ fn seg_dist(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
     dot(q, q).sqrt()
 }
 
+/// The four texels and weights of a bilinear sample of a periodic n×n map at (u, v) in 0..1.
+struct Tap {
+    i: [usize; 4],
+    tx: f32,
+    ty: f32,
+}
+
+impl Tap {
+    #[inline]
+    fn new(n: usize, u: f32, v: f32) -> Tap {
+        let x = u * n as f32 - 0.5;
+        let y = v * n as f32 - 0.5;
+        let (x0, y0) = (x.floor(), y.floor());
+        let ni = n as i32;
+        let (i, j) = (x0 as i32, y0 as i32);
+        let (i0, i1) = (i.rem_euclid(ni) as usize, (i + 1).rem_euclid(ni) as usize);
+        let (j0, j1) = (j.rem_euclid(ni) as usize * n, (j + 1).rem_euclid(ni) as usize * n);
+        Tap { i: [j0 + i0, j0 + i1, j1 + i0, j1 + i1], tx: x - x0, ty: y - y0 }
+    }
+    #[inline]
+    fn get(&self, f: &[f32]) -> f32 {
+        let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        l(l(f[self.i[0]], f[self.i[1]], self.tx), l(f[self.i[2]], f[self.i[3]], self.tx), self.ty)
+    }
+    #[inline]
+    fn get3(&self, f: &[[f32; 3]]) -> [f32; 3] {
+        let (a, b, c, d) = (f[self.i[0]], f[self.i[1]], f[self.i[2]], f[self.i[3]]);
+        let mut o = [0.0; 3];
+        for k in 0..3 {
+            let top = a[k] + (b[k] - a[k]) * self.tx;
+            let bot = c[k] + (d[k] - c[k]) * self.tx;
+            o[k] = top + (bot - top) * self.ty;
+        }
+        o
+    }
+}
+
 fn shade(node: &Node, sh: &Shader, tx: &Texel, cov: &mut [f64]) -> Shade {
     match node {
         Node::Leaf(i) => {
@@ -316,14 +361,17 @@ fn shade(node: &Node, sh: &Shader, tx: &Texel, cov: &mut [f64]) -> Shade {
                     continue;
                 }
                 let (u, v) = tx.uv[pi];
-                let c = render::sample3(&l.mat.color, l.s, u, v);
+                // One set of bilinear taps shared by every map of the leaf (same arithmetic as
+                // noise::sample and render::sample3, so the pixels are unchanged).
+                let tp = Tap::new(l.s, u, v);
+                let c = tp.get3(&l.mat.color);
                 for ch in 0..3 {
                     col[ch] += w * c[ch];
                 }
-                ro += w * sample(&l.mat.rough, l.s, u, v);
-                me += w * sample(&l.mat.metal, l.s, u, v);
+                ro += w * tp.get(&l.mat.rough);
+                me += w * tp.get(&l.mat.metal);
                 // Whiteout blend: each projection's tangent-space normal, swizzled into projection space.
-                let tn = render::sample3(&l.normals, l.s, u, v);
+                let tn = tp.get3(&l.normals);
                 let wv = match pi {
                     0 => {
                         let a = [tn[0] + ln[2], tn[1] + ln[1], tn[2].abs() * ln[0]];
@@ -380,6 +428,8 @@ struct Geo {
     feats: Vec<([f32; 3], [f32; 3], bool)>,
     tri_feat_start: Vec<u32>,
     tri_feat: Vec<u32>,
+    /// sheltered() per texel, for each distance asked for (distance bits, values).
+    shelter: Vec<(u32, Vec<f32>)>,
 }
 
 /// Eigenvectors of a symmetric 3x3 matrix (Jacobi), sorted by eigenvalue, largest first.
@@ -562,7 +612,7 @@ fn build_geo(p: &[[f32; 3]], idx: &[u32], ymin: f32, want_frames: bool, want_fea
     } else {
         tri_feat_start = vec![0; tris + 1];
     }
-    Geo { ymin, piece_of_tri, frames, feats, tri_feat_start, tri_feat }
+    Geo { ymin, piece_of_tri, frames, feats, tri_feat_start, tri_feat, shelter: Vec::new() }
 }
 
 struct Baked {
@@ -591,7 +641,121 @@ fn world_positions(g: &Glb, prim: &Json, world: &Mat4) -> Result<Vec<[f32; 3]>, 
     Ok((0..pos.len() / 3).map(|i| xform_point(world, [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]])).collect())
 }
 
-fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, ymin: f32) -> Result<Baked, String> {
+/// Fixed ray directions over a hemisphere around +z, cosine-weighted (denser towards the pole), so
+/// every ray counts the same.
+fn hemisphere(n: usize) -> Vec<[f32; 3]> {
+    let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
+    (0..n)
+        .map(|i| {
+            let u = (i as f32 + 0.5) / n as f32;
+            let (rad, phi) = (u.sqrt(), i as f32 * golden);
+            [rad * phi.cos(), rad * phi.sin(), (1.0 - u).sqrt()]
+        })
+        .collect()
+}
+
+/// How much of the sky above a point (position p, normal n) the model blocks within `dist` metres.
+fn shelter_at(bvh: &crate::bvh::Bvh, dirs: &[[f32; 3]], p: [f32; 3], n: [f32; 3], dist: f32, spin: f32) -> f32 {
+    // A frame around the normal, turned by `spin` so neighbouring samples use different rays.
+    let a = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let t0 = norm(cross(n, a));
+    let b0 = cross(n, t0);
+    let (cs, sn) = (spin.cos(), spin.sin());
+    let t = [t0[0] * cs + b0[0] * sn, t0[1] * cs + b0[1] * sn, t0[2] * cs + b0[2] * sn];
+    let b = cross(n, t);
+    let eps = (dist * 0.002).max(2e-4);
+    let o = [p[0] + n[0] * eps, p[1] + n[1] * eps, p[2] + n[2] * eps];
+    let mut blocked = 0.0;
+    for d in dirs {
+        let w = [t[0] * d[0] + b[0] * d[1] + n[0] * d[2], t[1] * d[0] + b[1] * d[1] + n[1] * d[2], t[2] * d[0] + b[2] * d[1] + n[2] * d[2]];
+        if let Some(h) = bvh.hit(o, w, dist) {
+            // Fade out over the far half so the result has no hard rim.
+            let f = ((h / dist - 0.5) * 2.0).clamp(0.0, 1.0);
+            blocked += 1.0 - f * f * (3.0 - 2.0 * f);
+        }
+    }
+    blocked / dirs.len() as f32
+}
+
+/// sheltered() for every covered texel: rays cast on a sparse grid of texels, then filled in from
+/// the nearest grid samples that lie close by on the surface and face the same way (so values never
+/// leak across UV seams); texels with no such sample cast their own rays.
+fn shelter_map(r: usize, covered: &[bool], geom: &(dyn Fn(usize) -> ([f32; 3], [f32; 3]) + Sync), bvh: &crate::bvh::Bvh, dist: f32) -> Vec<f32> {
+    let dirs = hemisphere(32);
+    let spin = |o: usize| (crate::eval::mix(55, o as u64) >> 40) as f32 / (1u64 << 24) as f32 * std::f32::consts::TAU;
+    // Space the ray samples about dist/8 apart on the surface: measure how long a texel is there
+    // (median over neighbouring covered texels), and pick the block size from that.
+    let mut lens: Vec<f32> = (0..r * r)
+        .step_by((r * r / 4000).max(1))
+        .filter(|&o| o % r + 1 < r && covered[o] && covered[o + 1])
+        .map(|o| {
+            let (a, _) = geom(o);
+            let (b, _) = geom(o + 1);
+            let d = sub(a, b);
+            dot(d, d).sqrt()
+        })
+        .filter(|l| *l > 0.0)
+        .collect();
+    lens.sort_by(f32::total_cmp);
+    let texel = lens.get(lens.len() / 2).copied().unwrap_or(dist);
+    let k = ((dist / 8.0 / texel).round() as usize).clamp(1, 32);
+    let gw = r.div_ceil(k);
+    // One sample per k×k block that has any covered texel: the covered texel nearest the block's centre,
+    // so thin UV islands still get samples.
+    let samples: Vec<Option<(f32, [f32; 3], [f32; 3])>> = par::map_grain(gw * gw, 64, |g| {
+        let (bx, by) = (g % gw * k, g / gw * k);
+        let c = (k as f32 - 1.0) * 0.5;
+        let mut best: Option<(f32, usize)> = None;
+        for y in by..(by + k).min(r) {
+            for x in bx..(bx + k).min(r) {
+                let o = y * r + x;
+                if covered[o] {
+                    let d = (x - bx) as f32 - c;
+                    let e = (y - by) as f32 - c;
+                    if best.is_none_or(|b| d * d + e * e < b.0) {
+                        best = Some((d * d + e * e, o));
+                    }
+                }
+            }
+        }
+        let (_, o) = best?;
+        let (p, n) = geom(o);
+        Some((shelter_at(bvh, &dirs, p, n, dist, spin(o)), p, n))
+    });
+    if k == 1 {
+        return (0..r * r).map(|o| samples[o].map_or(0.0, |s| s.0)).collect();
+    }
+    // Every texel: a smooth blend of the samples in the 3×3 blocks around it that lie close by on the
+    // surface and face the same way, so values never leak across UV seams or round sharp corners.
+    let sigma2 = (dist * 0.2).max(1e-3).powi(2);
+    par::map_grain(r * r, 2048, |o| {
+        if !covered[o] {
+            return 0.0;
+        }
+        let (x, y) = (o % r, o / r);
+        let (p, n) = geom(o);
+        let (gx, gy) = (x / k, y / k);
+        let (mut sum, mut wsum) = (0.0f32, 0.0f32);
+        for sy in gy.saturating_sub(1)..(gy + 2).min(gw) {
+            for sx in gx.saturating_sub(1)..(gx + 2).min(gw) {
+                if let Some((v, sp, sn)) = samples[sy * gw + sx] {
+                    let d = sub(sp, p);
+                    let w = (-dot(d, d) / sigma2).exp() * dot(sn, n).max(0.0).powi(8);
+                    sum += w * v;
+                    wsum += w;
+                }
+            }
+        }
+        if wsum > 0.02 {
+            sum / wsum
+        } else {
+            shelter_at(bvh, &dirs, p, n, dist, spin(o))
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, ymin: f32, scene: Option<&crate::bvh::Bvh>) -> Result<Baked, String> {
     let attrs = prim.get("attributes").ok_or("primitive has no attributes")?;
     let acc = |k: &str| attrs.get(k).and_then(|v| v.num()).map(|v| v as usize);
     if prim.get("mode").and_then(|m| m.num()).unwrap_or(4.0) != 4.0 {
@@ -775,7 +939,21 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, y
     // What the words and frames need from the geometry.
     let t_g = Instant::now();
     let want_feats = sh.words.iter().any(|w| matches!(w, Word::Edge | Word::Crevice));
-    let geo = build_geo(&p, &idx, ymin, sh.pieces, want_feats);
+    let mut geo = build_geo(&p, &idx, ymin, sh.pieces, want_feats);
+    if let (Some(bvh), false) = (scene, sh.shelter.is_empty()) {
+        let covered: Vec<bool> = texel_tri.iter().map(|&t| t != u32::MAX).collect();
+        let geom = |o: usize| {
+            let t = texel_tri[o] as usize;
+            let k = [idx[t * 3] as usize, idx[t * 3 + 1] as usize, idx[t * 3 + 2] as usize];
+            let [w0, w1] = texel_bary[o];
+            let w2 = 1.0 - w0 - w1;
+            let mixv = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| [a[0] * w0 + b[0] * w1 + c[0] * w2, a[1] * w0 + b[1] * w1 + c[1] * w2, a[2] * w0 + b[2] * w1 + c[2] * w2];
+            (mixv(p[k[0]], p[k[1]], p[k[2]]), norm(mixv(n[k[0]], n[k[1]], n[k[2]])))
+        };
+        for &d in &sh.shelter {
+            geo.shelter.push((d.to_bits(), shelter_map(r, &covered, &geom, bvh, d)));
+        }
+    }
     let geo_ms = t_g.elapsed().as_secs_f64() * 1000.0;
 
     // Shade every covered texel by walking the material tree.
@@ -825,7 +1003,7 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, y
                     let ws = (wx + wy + wz).max(1e-12);
                     // Texture coordinates per projection; "up" in the texture is +Y.
                     let uvs = [(lp[2] / tile, -lp[1] / tile), (lp[0] / tile, -lp[2] / tile), (lp[0] / tile, -lp[1] / tile)];
-                    let tx = Texel { ln, w: [wx / ws, wy / ws, wz / ws], uv: uvs.map(|(u, v)| (u.rem_euclid(1.0), v.rem_euclid(1.0))), wp, wn, tri: t, piece, s, geo: &geo };
+                    let tx = Texel { ln, w: [wx / ws, wy / ws, wz / ws], uv: uvs.map(|(u, v)| (u.rem_euclid(1.0), v.rem_euclid(1.0))), wp, wn, tri: t, piece, s, o, geo: &geo };
                     let sd = shade(&sh.root, sh, &tx, &mut acc);
                     let nw = if sh.pieces {
                         let rot = &geo.frames[piece as usize].0;
@@ -1024,16 +1202,44 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
             ymin = ymin.min(q[1]);
         }
     }
+    // Occlusion rays see the whole model (every node, matched or not), built only if a script asks.
+    let t_scene = Instant::now();
+    let scene = if evs.iter().any(|e| !e.shelter.is_empty()) {
+        let mut tris = Vec::new();
+        for (_, mi, world) in &instances {
+            for prim in meshes.get(*mi).and_then(|m| m.get("primitives")).map(|p| p.arr().to_vec()).unwrap_or_default() {
+                if prim.get("mode").and_then(|m| m.num()).unwrap_or(4.0) != 4.0 {
+                    continue;
+                }
+                let Ok(p) = world_positions(&g, &prim, world) else { continue };
+                let idx: Vec<u32> = match prim.get("indices").and_then(|v| v.num()) {
+                    Some(i) => g.indices(i as usize).unwrap_or_default(),
+                    None => (0..p.len() as u32).collect(),
+                };
+                for t in idx.chunks_exact(3) {
+                    if t.iter().all(|&i| (i as usize) < p.len()) {
+                        tris.push([p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]]);
+                    }
+                }
+            }
+        }
+        Some(crate::bvh::Bvh::new(tris))
+    } else {
+        None
+    };
+    if std::env::var("PATINA_TIMING").is_ok() && scene.is_some() {
+        eprintln!("  scene for sheltered(): {:.1}ms", t_scene.elapsed().as_secs_f64() * 1000.0);
+    }
     // Bake every part at once (each bake also splits its own work across the pool).
     let results: Vec<Result<Baked, String>> = std::thread::scope(|sc| {
         let hs: Vec<_> = tasks
             .iter()
             .map(|t| {
-                let (g, meshes, evs) = (&g, &meshes, &evs);
+                let (g, meshes, evs, scene) = (&g, &meshes, &evs, &scene);
                 sc.spawn(move || {
                     let prim = &meshes[t.mesh].get("primitives").unwrap().arr()[t.prim];
                     let ev = evs.iter().find(|e| e.label == job.maps[t.map].label).unwrap();
-                    bake(g, prim, &t.world, ev, job.size, &t.name, ymin)
+                    bake(g, prim, &t.world, ev, job.size, &t.name, ymin, scene.as_ref())
                 })
             })
             .collect();
@@ -1290,6 +1496,25 @@ mod tests {
     }
 
     #[test]
+    fn sheltered_sees_other_solids() {
+        // A floor and a wall meeting at x = 0: a point in the corner is sheltered, one in the open is not.
+        let mut tris = Vec::new();
+        for (a, b, c, d) in [([0.0, 0.0, -1.0], [2.0, 0.0, -1.0], [2.0, 0.0, 1.0], [0.0, 0.0, 1.0]), ([0.0, 0.0, -1.0], [0.0, 2.0, -1.0], [0.0, 2.0, 1.0], [0.0, 0.0, 1.0])] {
+            tris.push([a, b, c]);
+            tris.push([a, c, d]);
+        }
+        let bvh = crate::bvh::Bvh::new(tris);
+        let dirs = hemisphere(32);
+        let corner = shelter_at(&bvh, &dirs, [0.02, 0.0, 0.0], [0.0, 1.0, 0.0], 0.3, 0.0);
+        let open = shelter_at(&bvh, &dirs, [1.5, 0.0, 0.0], [0.0, 1.0, 0.0], 0.3, 0.0);
+        assert!(corner > 0.3, "corner {corner}");
+        assert!(open < 1e-6, "open {open}");
+        // A lone box is never sheltered: nothing else blocks its sky.
+        let r = apply_cube("out = stone() | layer(moss(), sheltered(0.3))", 128);
+        assert!(r.parts[0].layers[0].1 < 1e-3, "{}", r.parts[0].layers[0].1);
+    }
+
+    #[test]
     fn pieces_get_their_own_frames() {
         let mut cv = [[0.0f64; 3]; 3];
         cv[0][0] = 1.0;
@@ -1366,7 +1591,7 @@ mod tests {
                 out: dir.join("bad_out.glb"),
                 maps: vec![PartMap {
                     part: "*".into(),
-                    src: "project = \"pieces\"\nout = stone() | layer(moss(), up() + edge(0.1) + crevice(0.1) + near_ground() + piece() | threshold(0.6))".into(),
+                    src: "project = \"pieces\"\nout = stone() | layer(moss(), up() + edge(0.1) + crevice(0.1) + near_ground() + piece() + sheltered(0.2) | threshold(0.6))".into(),
                     label: "stone".into(),
                 }],
                 size: 64,

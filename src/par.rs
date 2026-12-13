@@ -131,11 +131,16 @@ unsafe impl<T> Sync for Ptr<T> {}
 
 /// Build a Vec of `len` items in parallel, `f(k)` for each index.
 pub fn map<T: Copy + Send + Sync>(len: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    map_grain(len, (len / (threads() * 4)).max(4096), f)
+}
+
+/// `map` with pieces of `grain` items: small for costly items (ray casts), so the work stays balanced.
+pub fn map_grain<T: Copy + Send + Sync>(len: usize, grain: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     // Not zero-filled first: every slot is written exactly once below, by the thread that owns it, so
     // the memory is also first touched on the thread that uses it.
     let mut out: Vec<T> = Vec::with_capacity(len);
     let ptr = Ptr(out.as_mut_ptr());
-    let grain = (len / (threads() * 4)).max(4096);
+    let grain = grain.max(1);
     for_range(len, grain, &|s, e| {
         let p = ptr;
         for k in s..e {

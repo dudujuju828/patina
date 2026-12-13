@@ -98,6 +98,7 @@ A script can say where things go in words about the surface, which `patina apply
 | `crevice(width)` | in inside corners and folds, where steps meet walls |
 | `near_ground(height)` | near the model's lowest point |
 | `piece(seed)` | one random value for each separate piece (each board, each stone) |
+| `sheltered(distance)` | how much of the open sky other surfaces block within `distance` metres: gaps between boards, under ledges, where one solid meets another (rays against the whole model) |
 
 and `project = "pieces"` gives every separate piece its own frame, long side along the pattern's x, so
 wood grain runs along each board and no two boards are alike. Words combine with patterns like any
@@ -126,6 +127,12 @@ OK [evaluate 112.0ms, bake 62.4ms, encode 33.2ms, write 9.4ms = 217.0ms] wrote M
 two shades of board, `edge()` for wear) on a bench with 14 separate pieces.* The report gives each layer's
 real coverage on each part, so an agent can aim for "moss on about a third of it" without looking.
 `patina check` still runs such scripts: the words read as 0 there, and a note says so.
+
+![An old grey bench with moss where the back boards meet the posts, at the tops of the legs under the seat, in the gaps between slats and at the feet.](docs/images/bench_sheltered.jpg)
+
+*`examples/old_bench.pat`: moss by `sheltered(0.08)`, `crevice()` and `near_ground()`. The rays see every
+part of the model, so the leg tops tucked under the seat and the boards' ends against the posts are found
+even though they are separate solids.* 
 
 ### Against Blender
 

@@ -20,7 +20,8 @@
    outside 0..1, or a bake sharper than the material (raise `--material-size`). Parts need UVs; in
    Sculta, end a part with `| unwrap()`.
 6. To place layers by shape, use surface words as masks: `up()`, `edge(w)`, `crevice(w)`,
-   `near_ground(h)`, `piece(seed)`. Each part's report lists every layer as "kind by words" with its
+   `near_ground(h)`, `piece(seed)`, `sheltered(d)` (where other parts of the model block the sky:
+   the word for where separate solids meet). Each part's report lists every layer as "kind by words" with its
    real coverage; tune thresholds against those numbers. For wood, planks or anything with a grain, set
    `project = "pieces"` so each separate piece gets its own frame. Members fused into one solid (a
    Sculta list that overlaps) count as one piece: keep them as separate parts or leave a gap.

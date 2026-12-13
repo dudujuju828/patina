@@ -20,6 +20,8 @@ Recipes (prelude): stone(scale=5,seed,dark,light,matte=0.88) moss(clump=0.03,see
 Surface words, measured on the model by `patina apply` (elsewhere they read 0, piece() 0.5):
   up() facing up 0..1   edge(width=0.02) near convex edges   crevice(width=0.02) in inside corners and folds
   near_ground(height=0.3) near the model's lowest point   piece(seed) one random value per separate piece
+  sheltered(distance=0.3) how much of the sky other surfaces (any part of the model) block within distance
+    metres: gaps between boards, under ledges, where one solid meets another. 0 in the open.
   Combine them with + - * max min mix threshold levels ... and patterns; use them as layer masks or wet amounts:
   out = rock | layer(moss(), (up() + crevice(0.05)) * noise(4, octaves=3) | threshold(0.4, soft=0.1))
   project = "world" (default: patterns fixed in the world, texture up = world up) or "pieces" (each separate

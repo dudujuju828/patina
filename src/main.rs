@@ -1,6 +1,7 @@
 //! patina: an AI-native procedural material language. Text in; PBR maps, a preview and a report out.
 
 mod apply;
+mod bvh;
 mod engine;
 mod eval;
 #[cfg(test)]
