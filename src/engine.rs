@@ -28,12 +28,10 @@ pub struct Evaluated {
 
 fn prelude() -> Result<&'static [Stmt], String> {
     static P: OnceLock<Result<Vec<Stmt>, String>> = OnceLock::new();
-    P.get_or_init(|| {
-        parser::Parser::new(lexer::lex(PRELUDE).map_err(|e| format!("prelude: {e}"))?).program().map_err(|e| format!("prelude: {e}"))
-    })
-    .as_ref()
-    .map(|v| v.as_slice())
-    .map_err(|e| e.clone())
+    P.get_or_init(|| parser::Parser::new(lexer::lex(PRELUDE).map_err(|e| format!("prelude: {e}"))?).program().map_err(|e| format!("prelude: {e}")))
+        .as_ref()
+        .map(|v| v.as_slice())
+        .map_err(|e| e.clone())
 }
 
 /// Parse and evaluate a script (after the prelude). `cache` carries results between runs; it is handed
@@ -60,11 +58,27 @@ fn evaluate_in(ctx: &mut Ctx, src: &str, size: usize) -> Result<Evaluated, Strin
         Some(Value::Mat(m)) => m,
         Some(Value::Color(c)) => {
             notes.push(format!("'{name}' is a colour, so it was wrapped as material(color={name}) with default roughness 0.5"));
-            Arc::new(Material { color: c, rough: Arc::new(vec![0.5; size * size]), metal: Arc::new(vec![0.0; size * size]), height: Arc::new(vec![0.5; size * size]), normal_strength: 1.0, kind: String::new(), base_share: None })
+            Arc::new(Material {
+                color: c,
+                rough: Arc::new(vec![0.5; size * size]),
+                metal: Arc::new(vec![0.0; size * size]),
+                height: Arc::new(vec![0.5; size * size]),
+                normal_strength: 1.0,
+                kind: String::new(),
+                base_share: None,
+            })
         }
         Some(Value::Field(f)) => {
             notes.push(format!("'{name}' is a field, so it was shown as a grey material (colour and height = {name})"));
-            Arc::new(Material { color: Arc::new(f.iter().map(|&x| [x; 3]).collect()), rough: Arc::new(vec![0.5; size * size]), metal: Arc::new(vec![0.0; size * size]), height: f, normal_strength: 1.0, kind: String::new(), base_share: None })
+            Arc::new(Material {
+                color: Arc::new(f.iter().map(|&x| [x; 3]).collect()),
+                rough: Arc::new(vec![0.5; size * size]),
+                metal: Arc::new(vec![0.0; size * size]),
+                height: f,
+                normal_strength: 1.0,
+                kind: String::new(),
+                base_share: None,
+            })
         }
         Some(other) => return Err(format!("'{name}' is a {}, but the output must be a material", other.type_name())),
         None => return Err(format!("'{name}' was never assigned")),
@@ -135,10 +149,8 @@ pub fn write_maps(m: &Material, n: usize, dir: &Path, preview: bool, compress: b
     }
     // All files at once; each encoder also splits its own work across the pool.
     let results: Vec<Result<(), String>> = std::thread::scope(|s| {
-        let handles: Vec<_> = jobs
-            .iter()
-            .map(|&(name, w, h, ch, b16, px)| s.spawn(move || png::write(&dir.join(name), w, h, ch, b16, px, compress).map_err(|e| format!("{name}: {e}"))))
-            .collect();
+        let handles: Vec<_> =
+            jobs.iter().map(|&(name, w, h, ch, b16, px)| s.spawn(move || png::write(&dir.join(name), w, h, ch, b16, px, compress).map_err(|e| format!("{name}: {e}")))).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("writer panicked".into()))).collect()
     });
     for r in results {
@@ -184,7 +196,19 @@ pub struct Outcome {
 }
 
 pub fn run(job: &Job, cache: &mut Cache) -> Outcome {
-    let mut o = Outcome { status: "ERROR", error: None, ev: None, report: None, hash: String::new(), check_ms: 0.0, write_ms: 0.0, files: Vec::new(), preview: None, size: job.size, tile: job.tile };
+    let mut o = Outcome {
+        status: "ERROR",
+        error: None,
+        ev: None,
+        report: None,
+        hash: String::new(),
+        check_ms: 0.0,
+        write_ms: 0.0,
+        files: Vec::new(),
+        preview: None,
+        size: job.size,
+        tile: job.tile,
+    };
     let ev = match evaluate(&job.src, job.size, job.tile, cache) {
         Ok(e) => e,
         Err(e) => {

@@ -59,11 +59,7 @@ pub fn parse_hex(s: &str) -> Option<[f32; 3]> {
     let h = s.strip_prefix('#')?;
     let digits: Vec<u32> = h.chars().map(|c| c.to_digit(16)).collect::<Option<_>>()?;
     match digits.len() {
-        6 => Some([
-            (digits[0] * 16 + digits[1]) as f32 / 255.0,
-            (digits[2] * 16 + digits[3]) as f32 / 255.0,
-            (digits[4] * 16 + digits[5]) as f32 / 255.0,
-        ]),
+        6 => Some([(digits[0] * 16 + digits[1]) as f32 / 255.0, (digits[2] * 16 + digits[3]) as f32 / 255.0, (digits[4] * 16 + digits[5]) as f32 / 255.0]),
         3 => Some([digits[0] as f32 / 15.0, digits[1] as f32 / 15.0, digits[2] as f32 / 15.0]),
         _ => None,
     }

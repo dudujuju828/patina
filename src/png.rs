@@ -1,7 +1,6 @@
 //! A minimal PNG writer (8- or 16-bit, grey or RGB) with real DEFLATE compression using fixed Huffman
 //! codes and a small LZ77 matcher. No dependencies.
 
-
 fn crc_table() -> &'static [u32; 256] {
     static T: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     T.get_or_init(|| {

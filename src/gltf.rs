@@ -17,7 +17,7 @@ pub fn read(path: &std::path::Path) -> Result<Glb, String> {
     if u32at(4)? != 2 {
         return Err("only glTF 2.0 is supported".into());
     }
-    let jlen = u32at(12)? as usize;
+    let jlen = (u32at(12)? as usize).min(d.len());
     if u32at(16)? != 0x4E4F_534A {
         return Err("the first chunk of the .glb is not JSON".into());
     }
@@ -27,7 +27,7 @@ pub fn read(path: &std::path::Path) -> Result<Glb, String> {
     let o = 20 + jlen;
     if d.len() >= o + 8 && u32at(o + 4)? == 0x004E_4942 {
         let blen = u32at(o)? as usize;
-        bin = d.get(o + 8..o + 8 + blen).ok_or("binary chunk is truncated")?.to_vec();
+        bin = d.get(o + 8..(o + 8).saturating_add(blen)).ok_or("binary chunk is truncated")?.to_vec();
     }
     Ok(Glb { json, bin })
 }
@@ -90,8 +90,12 @@ impl Glb {
         }
         let start = bv.get("byteOffset").and_then(|v| v.num()).unwrap_or(0.0) as usize + acc.get("byteOffset").and_then(|v| v.num()).unwrap_or(0.0) as usize;
         let stride = bv.get("byteStride").and_then(|v| v.num()).map(|s| s as usize).unwrap_or(comps * csize);
-        let need = if count == 0 { 0 } else { (count - 1) * stride + comps * csize };
-        let data = self.bin.get(start..start + need).ok_or("accessor reaches past the end of the buffer")?;
+        if stride < comps * csize && count > 1 {
+            return Err(format!("accessor {acc_i}: byteStride is smaller than one element"));
+        }
+        let need = if count == 0 { Some(0) } else { (count - 1).checked_mul(stride).and_then(|v| v.checked_add(comps * csize)) };
+        let end = need.and_then(|v| v.checked_add(start)).ok_or("accessor reaches past the end of the buffer")?;
+        let data = self.bin.get(start..end).ok_or("accessor reaches past the end of the buffer")?;
         Ok((data, count, comps, ctype, stride))
     }
 
@@ -113,8 +117,8 @@ impl Glb {
 
     pub fn indices(&self, acc_i: usize) -> Result<Vec<u32>, String> {
         let (data, count, comps, ctype, stride) = self.view(acc_i)?;
-        if comps != 1 {
-            return Err("indices must be scalars".into());
+        if comps != 1 || !matches!(ctype, 5121 | 5123 | 5125) {
+            return Err("indices must be unsigned 8, 16 or 32-bit scalars".into());
         }
         Ok((0..count)
             .map(|e| {

@@ -115,12 +115,7 @@ fn call(name: &str, args: &Json, cache: &mut Cache) -> Result<(Vec<Json>, bool),
             cache.trim(engine::cache_budget());
             let (h0, m0) = (cache.hits, cache.misses);
             let o = engine::run(&job, cache);
-            let reused = format!(
-                ",\"cache\":{{\"reused\":{},\"computed\":{},\"held_mb\":{}}}}}",
-                cache.hits - h0,
-                cache.misses - m0,
-                cache.bytes() >> 20
-            );
+            let reused = format!(",\"cache\":{{\"reused\":{},\"computed\":{},\"held_mb\":{}}}}}", cache.hits - h0, cache.misses - m0, cache.bytes() >> 20);
             let mut j = o.json();
             j.pop(); // reopen the object to add the cache numbers
             j.push_str(&reused);
@@ -163,7 +158,8 @@ fn call(name: &str, args: &Json, cache: &mut Cache) -> Result<(Vec<Json>, bool),
             if !(16.0..=8192.0).contains(&size) || !(16.0..=8192.0).contains(&msize) {
                 return Err("sizes must be between 16 and 8192".into());
             }
-            let job = crate::apply::ApplyJob { model, out: out.clone(), maps, size: size as usize, material_size: msize as usize, strict: true, compress: !b("fast").unwrap_or(false) };
+            let job =
+                crate::apply::ApplyJob { model, out: out.clone(), maps, size: size as usize, material_size: msize as usize, strict: true, compress: !b("fast").unwrap_or(false) };
             cache.trim(engine::cache_budget());
             match crate::apply::apply(&job, cache) {
                 Ok(r) => Ok((vec![text_content(r.json(&out))], false)),

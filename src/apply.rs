@@ -58,14 +58,8 @@ pub struct ApplyResult {
 impl ApplyResult {
     pub fn text(&self, out: &std::path::Path) -> String {
         let total: f64 = self.ms.iter().sum();
-        let mut s = format!(
-            "OK [evaluate {:.1}ms, bake {:.1}ms, encode {:.1}ms, write {:.1}ms = {total:.1}ms] wrote {}\n",
-            self.ms[0],
-            self.ms[1],
-            self.ms[2],
-            self.ms[3],
-            out.display()
-        );
+        let mut s =
+            format!("OK [evaluate {:.1}ms, bake {:.1}ms, encode {:.1}ms, write {:.1}ms = {total:.1}ms] wrote {}\n", self.ms[0], self.ms[1], self.ms[2], self.ms[3], out.display());
         for p in &self.parts {
             s += &format!(
                 "- {} <- {} ({}): {} triangles, {:.0}% of the texture used, {:.0} px/m (material {:.0} px/m)\n",
@@ -131,11 +125,7 @@ struct Evaluated {
 }
 
 fn xform_point(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
-    [
-        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
-        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
-        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
-    ]
+    [m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13], m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]]
 }
 
 fn xform_dir(m: &[f32; 9], d: [f32; 3]) -> [f32; 3] {
@@ -195,17 +185,22 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, ev: &Evaluated, r: usize, part: &str
         return Err(format!("part '{part}' is not made of triangles"));
     }
     let pos = g.floats(acc("POSITION").ok_or_else(|| format!("part '{part}' has no positions"))?, 3)?;
-    let uv = g.floats(
-        acc("TEXCOORD_0").ok_or_else(|| format!("part '{part}' has no UVs, so there is nowhere to bake the texture; unwrap it first (in Sculta: `| unwrap()`)"))?,
-        2,
-    )?;
+    let uv =
+        g.floats(acc("TEXCOORD_0").ok_or_else(|| format!("part '{part}' has no UVs, so there is nowhere to bake the texture; unwrap it first (in Sculta: `| unwrap()`)"))?, 2)?;
     let nv = pos.len() / 3;
-    let idx: Vec<u32> = match prim.get("indices").and_then(|v| v.num()) {
+    if uv.len() / 2 != nv {
+        return Err(format!("part '{part}': {} UVs for {nv} vertices; the file is damaged", uv.len() / 2));
+    }
+    let mut idx: Vec<u32> = match prim.get("indices").and_then(|v| v.num()) {
         Some(i) => g.indices(i as usize)?,
         None => (0..nv as u32).collect(),
     };
     if idx.iter().any(|&i| i as usize >= nv) {
         return Err(format!("part '{part}': an index points past the vertex list"));
+    }
+    idx.truncate(idx.len() / 3 * 3);
+    if pos.iter().chain(uv.iter()).any(|v| !v.is_finite()) {
+        return Err(format!("part '{part}': a position or UV is not a finite number; the file is damaged"));
     }
     let (lin, cof) = linear_parts(world);
     let p: Vec<[f32; 3]> = (0..nv).map(|i| xform_point(world, [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]])).collect();
@@ -213,6 +208,9 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, ev: &Evaluated, r: usize, part: &str
     let mut n: Vec<[f32; 3]> = match acc("NORMAL") {
         Some(a) => {
             let v = g.floats(a, 3)?;
+            if v.len() / 3 != nv {
+                return Err(format!("part '{part}': {} normals for {nv} vertices; the file is damaged", v.len() / 3));
+            }
             (0..nv).map(|i| xform_dir(&cof, [v[i * 3], v[i * 3 + 1], v[i * 3 + 2]])).collect()
         }
         None => {
@@ -232,6 +230,9 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, ev: &Evaluated, r: usize, part: &str
     let tan: Vec<[f32; 4]> = match acc("TANGENT") {
         Some(a) => {
             let v = g.floats(a, 4)?;
+            if v.len() / 4 != nv {
+                return Err(format!("part '{part}': {} tangents for {nv} vertices; the file is damaged", v.len() / 4));
+            }
             (0..nv)
                 .map(|i| {
                     let t = xform_dir(&lin, [v[i * 4], v[i * 4 + 1], v[i * 4 + 2]]);
@@ -344,7 +345,8 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, ev: &Evaluated, r: usize, part: &str
                         if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                             continue;
                         }
-                        let mixv = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| [a[0] * w0 + b[0] * w1 + c[0] * w2, a[1] * w0 + b[1] * w1 + c[1] * w2, a[2] * w0 + b[2] * w1 + c[2] * w2];
+                        let mixv =
+                            |a: [f32; 3], b: [f32; 3], c: [f32; 3]| [a[0] * w0 + b[0] * w1 + c[0] * w2, a[1] * w0 + b[1] * w1 + c[1] * w2, a[2] * w0 + b[2] * w1 + c[2] * w2];
                         let wp = mixv(p[k[0]], p[k[1]], p[k[2]]);
                         let wn = norm(mixv(n[k[0]], n[k[1]], n[k[2]]));
                         let t3 = |i: usize| [tan[k[i]][0], tan[k[i]][1], tan[k[i]][2]];
@@ -529,7 +531,8 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
         }
         let mesh_name = mesh.get("name").and_then(|n| n.str()).unwrap_or("").to_string();
         for (pi, prim) in mesh.get("primitives").map(|p| p.arr().to_vec()).unwrap_or_default().iter().enumerate() {
-            let mat_name = prim.get("material").and_then(|m| m.num()).and_then(|m| materials.get(m as usize)).and_then(|m| m.get("name")).and_then(|n| n.str()).unwrap_or("").to_string();
+            let mat_name =
+                prim.get("material").and_then(|m| m.num()).and_then(|m| materials.get(m as usize)).and_then(|m| m.get("name")).and_then(|n| n.str()).unwrap_or("").to_string();
             let names: Vec<&str> = users.iter().map(|u| u.0.as_str()).chain([mesh_name.as_str(), mat_name.as_str()]).filter(|s| !s.is_empty()).collect();
             let label = names.first().map(|s| s.to_string()).unwrap_or_else(|| format!("mesh {mi}"));
             let hit = job.maps.iter().position(|m| names.iter().any(|n| *n == m.part)).or_else(|| job.maps.iter().position(|m| m.part == "*"));
@@ -550,7 +553,13 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
             names.extend(materials.iter().filter_map(|m| m.get("name").and_then(|n| n.str()).map(String::from)));
             names.sort();
             names.dedup();
-            return Err(format!("--map {}=...: no node, mesh or material is called '{}'{}; the model has: {}", m.part, m.part, crate::eval::suggest(&m.part, names.iter().map(|s| s.as_str())), names.join(", ")));
+            return Err(format!(
+                "--map {}=...: no node, mesh or material is called '{}'{}; the model has: {}",
+                m.part,
+                m.part,
+                crate::eval::suggest(&m.part, names.iter().map(|s| s.as_str())),
+                names.join(", ")
+            ));
         }
     }
 
@@ -597,11 +606,7 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
     let t2 = Instant::now();
     let r = job.size;
     let pngs: Vec<Vec<u8>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = baked
-            .iter()
-            .flat_map(|b| [&b.albedo, &b.orm, &b.normal])
-            .map(|px| sc.spawn(move || png::encode(r, r, 3, false, px, job.compress)))
-            .collect();
+        let hs: Vec<_> = baked.iter().flat_map(|b| [&b.albedo, &b.orm, &b.normal]).map(|px| sc.spawn(move || png::encode(r, r, 3, false, px, job.compress))).collect();
         hs.into_iter().map(|h| h.join().expect("encoder panicked")).collect()
     });
     let encode_ms = t2.elapsed().as_secs_f64() * 1000.0;
@@ -759,9 +764,97 @@ mod tests {
         apply(&ApplyJob { out: out2.clone(), ..job }, &mut Cache::default()).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&out2).unwrap());
         // A wrong part name lists the real ones.
-        let bad = ApplyJob { model: src, out: dir.join("x.glb"), maps: vec![PartMap { part: "Bx".into(), src: "out = stone()".into(), label: "s".into() }], size: 64, material_size: 64, strict: true, compress: true };
+        let bad = ApplyJob {
+            model: src,
+            out: dir.join("x.glb"),
+            maps: vec![PartMap { part: "Bx".into(), src: "out = stone()".into(), label: "s".into() }],
+            size: 64,
+            material_size: 64,
+            strict: true,
+            compress: true,
+        };
         let e = apply(&bad, &mut Cache::default()).err().unwrap();
         assert!(e.contains("Box") && e.contains("BoxMesh"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fuzz_damaged_models_never_panic() {
+        let n: usize = std::env::var("PATINA_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        let dir = std::env::temp_dir().join(format!("patina_glb_fuzz_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("cube.glb");
+        cube_glb(&src);
+        let good = std::fs::read(&src).unwrap();
+        let jlen = u32::from_le_bytes([good[12], good[13], good[14], good[15]]) as usize;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m.max(1) as u64) as usize
+        };
+        let mut cache = Cache::default();
+        let (mut ok, mut err) = (0, 0);
+        for i in 0..n {
+            let mut d = good.clone();
+            for _ in 0..1 + rnd(6) {
+                if d.len() < good.len() {
+                    break; // already truncated
+                }
+                match rnd(4) {
+                    // A digit in the JSON changed: counts, offsets, indices, strides.
+                    0 => {
+                        let digits: Vec<usize> = (20..20 + jlen).filter(|&k| d[k].is_ascii_digit()).collect();
+                        let k = digits[rnd(digits.len())];
+                        d[k] = b"0123456789"[rnd(10)];
+                    }
+                    // Any byte of the geometry changed (positions, UVs, indices).
+                    1 => {
+                        let k = 20 + jlen + 8 + rnd(d.len() - 28 - jlen);
+                        d[k] = rnd(256) as u8;
+                    }
+                    // A whole float made extreme or not-a-number.
+                    2 => {
+                        let k = (20 + jlen + 8 + rnd(d.len() - 32 - jlen)) & !3;
+                        let v = [f32::NAN, f32::INFINITY, -1e30, 1e30, 0.0, -0.0][rnd(6)];
+                        d[k..k + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    // Truncated or a header field changed.
+                    _ => {
+                        if rnd(2) == 0 {
+                            d.truncate(rnd(d.len()));
+                        } else if d.len() > 16 {
+                            let k = rnd(16);
+                            d[k] = rnd(256) as u8;
+                        }
+                    }
+                }
+            }
+            let path = dir.join("bad.glb");
+            std::fs::write(&path, &d).unwrap();
+            let job = ApplyJob {
+                model: path,
+                out: dir.join("bad_out.glb"),
+                maps: vec![PartMap { part: "*".into(), src: "out = stone()".into(), label: "stone".into() }],
+                size: 64,
+                material_size: 32,
+                strict: true,
+                compress: false,
+            };
+            let t = Instant::now();
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(&job, &mut cache))) {
+                Ok(Ok(_)) => ok += 1,
+                Ok(Err(_)) => err += 1,
+                Err(p) => {
+                    let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                    std::fs::write(dir.join(format!("panic_{i}.glb")), &d).ok();
+                    panic!("damaged model {i} panicked: {msg} (kept in {})", dir.display());
+                }
+            }
+            assert!(t.elapsed().as_secs_f64() < 2.0, "damaged model {i} took {:?}", t.elapsed());
+        }
+        eprintln!("glb fuzz: {n} damaged models, {ok} applied, {err} refused with an error");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

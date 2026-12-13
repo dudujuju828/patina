@@ -3,6 +3,8 @@
 mod apply;
 mod engine;
 mod eval;
+#[cfg(test)]
+mod fuzz;
 mod gltf;
 mod json;
 mod lexer;
@@ -18,8 +20,6 @@ mod serve;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
-
-
 
 const USAGE: &str = "patina 0.1.0: procedural PBR materials for AI agents
 
@@ -59,7 +59,22 @@ struct Opts {
 fn parse_args() -> Result<Opts, String> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".into());
-    let mut o = Opts { cmd, file: None, out: PathBuf::from("out"), size: 512, tile: 1.0, json: false, strict: true, preview: true, profile: false, compress: true, maps: Vec::new(), material_size: None, out_set: false, size_set: false };
+    let mut o = Opts {
+        cmd,
+        file: None,
+        out: PathBuf::from("out"),
+        size: 512,
+        tile: 1.0,
+        json: false,
+        strict: true,
+        preview: true,
+        profile: false,
+        compress: true,
+        maps: Vec::new(),
+        material_size: None,
+        out_set: false,
+        size_set: false,
+    };
     while let Some(a) = args.next() {
         match a.as_str() {
             "--out" | "-o" => {
@@ -113,7 +128,8 @@ fn watch(o: &Opts) -> Result<ExitCode, String> {
             last = stamp;
             if let Ok(src) = std::fs::read_to_string(&path) {
                 cache.trim(engine::cache_budget());
-                let job = engine::Job { src, size: o.size, tile: o.tile, strict: o.strict, out: Some(o.out.clone()), preview_file: o.preview, compress: o.compress, preview_png: false };
+                let job =
+                    engine::Job { src, size: o.size, tile: o.tile, strict: o.strict, out: Some(o.out.clone()), preview_file: o.preview, compress: o.compress, preview_png: false };
                 let out = engine::run(&job, &mut cache);
                 print!("{}", out.text(o.profile));
                 println!("cache: {} steps, {} MB\n", cache.entries(), cache.bytes() >> 20);
@@ -237,11 +253,20 @@ fn run() -> Result<ExitCode, String> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    // Evaluation recurses as deep as an expression is nested (capped by the parser). The main
+    // thread's stack is only 1 MB on Windows, so the work runs on a thread with room to spare.
+    let work = std::thread::Builder::new().stack_size(256 << 20).spawn(|| match run() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERR: {e}");
             ExitCode::from(2)
+        }
+    });
+    match work.map(|h| h.join()) {
+        Ok(Ok(c)) => c,
+        _ => {
+            eprintln!("ERR: internal error (please report it with the script that caused it)");
+            ExitCode::from(70)
         }
     }
 }
@@ -295,6 +320,25 @@ mod tests {
                 assert!((fast[j * n + i] - r).abs() < 1e-5, "pixel {i},{j}: {} vs {r}", fast[j * n + i]);
             }
         }
+    }
+
+    #[test]
+    fn deep_or_long_expressions_are_refused_not_crashed() {
+        let mut c = eval::Cache::default();
+        for src in [
+            format!("out = {}1{}", "(".repeat(100_000), ")".repeat(100_000)),
+            format!("out = {}noise(){}", "invert(".repeat(20_000), ")".repeat(20_000)),
+            format!("out = 1{}", " + 1".repeat(200_000)),
+            format!("out = {}1", "-".repeat(50_000)),
+            format!("out = noise(){}", " | invert()".repeat(50_000)),
+        ] {
+            let e = engine::evaluate(&src, 32, 1.0, &mut c).err().expect("should be refused");
+            assert!(e.contains("split it into named steps"), "{e}");
+        }
+        // Just under the cap still works (on a big stack, as main runs it).
+        let ok = format!("out = {}noise(){}", "invert(".repeat(900), ")".repeat(900));
+        let h = std::thread::Builder::new().stack_size(256 << 20).spawn(move || engine::evaluate(&ok, 32, 1.0, &mut eval::Cache::default()).is_ok()).unwrap();
+        assert!(h.join().unwrap());
     }
 
     #[test]

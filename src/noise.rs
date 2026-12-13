@@ -39,16 +39,7 @@ pub fn par_fill<F: Fn(f32, f32) -> f32 + Sync>(n: usize, f: F) -> Vec<f32> {
     out
 }
 
-const GRAD: [(f32, f32); 8] = [
-    (1.0, 0.0),
-    (-1.0, 0.0),
-    (0.0, 1.0),
-    (0.0, -1.0),
-    (0.7071, 0.7071),
-    (-0.7071, 0.7071),
-    (0.7071, -0.7071),
-    (-0.7071, -0.7071),
-];
+const GRAD: [(f32, f32); 8] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7071, 0.7071), (-0.7071, 0.7071), (0.7071, -0.7071), (-0.7071, -0.7071)];
 
 /// Periodic gradient (Perlin) noise (the reference version; `fbm_field` is the fast one, and a test
 /// keeps them equal), roughly -0.7..0.7, repeating fx times across and fy times down.
@@ -63,11 +54,7 @@ pub fn perlin(u: f32, v: f32, fx: i32, fy: i32, seed: u32) -> f32 {
         a * dx + b * dy
     };
     let (sx, sy) = (fade(tx), fade(ty));
-    lerp(
-        lerp(g(0, 0, tx, ty), g(1, 0, tx - 1.0, ty), sx),
-        lerp(g(0, 1, tx, ty - 1.0), g(1, 1, tx - 1.0, ty - 1.0), sx),
-        sy,
-    )
+    lerp(lerp(g(0, 0, tx, ty), g(1, 0, tx - 1.0, ty), sx), lerp(g(0, 1, tx, ty - 1.0), g(1, 1, tx - 1.0, ty - 1.0), sx), sy)
 }
 
 /// Fractal noise: `octaves` layers, each twice the frequency and `gain` times the strength.

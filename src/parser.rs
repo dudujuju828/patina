@@ -39,11 +39,25 @@ pub enum Stmt {
 pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    /// How deep the expression being parsed is (brackets, calls and chained operators). Evaluation
+    /// recurses as deep as this, so it is capped.
+    depth: usize,
 }
+
+/// Deeper expressions are refused with a hint; real scripts stay far below this.
+const MAX_DEPTH: usize = 1000;
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
-        Parser { toks, pos: 0 }
+        Parser { toks, pos: 0, depth: 0 }
+    }
+
+    fn deeper(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(format!("line {}: expression nested or chained more than {MAX_DEPTH} deep; split it into named steps", self.line()));
+        }
+        Ok(())
     }
 
     fn peek(&self) -> &Tok {
@@ -139,8 +153,16 @@ impl Parser {
     }
 
     pub fn expr(&mut self) -> Result<Expr, String> {
+        let base = self.depth;
+        let r = self.expr_inner();
+        self.depth = base;
+        r
+    }
+
+    fn expr_inner(&mut self) -> Result<Expr, String> {
         let mut e = self.sum()?;
         while *self.peek() == Tok::Op('|') {
+            self.deeper()?;
             self.next();
             let line = self.line();
             let f = self.ident("a function name after '|'")?;
@@ -157,6 +179,7 @@ impl Parser {
     fn sum(&mut self) -> Result<Expr, String> {
         let mut l = self.prod()?;
         while let Tok::Op(c @ ('+' | '-')) = *self.peek() {
+            self.deeper()?;
             let line = self.line();
             self.next();
             let r = self.prod()?;
@@ -168,6 +191,7 @@ impl Parser {
     fn prod(&mut self) -> Result<Expr, String> {
         let mut l = self.unary()?;
         while let Tok::Op(c @ ('*' | '/')) = *self.peek() {
+            self.deeper()?;
             let line = self.line();
             self.next();
             let r = self.unary()?;
@@ -180,7 +204,10 @@ impl Parser {
         if *self.peek() == Tok::Op('-') {
             let line = self.line();
             self.next();
-            return Ok(Expr::Neg(Box::new(self.unary()?), line));
+            self.deeper()?;
+            let r = self.unary();
+            self.depth -= 1;
+            return Ok(Expr::Neg(Box::new(r?), line));
         }
         self.atom()
     }
@@ -193,14 +220,19 @@ impl Parser {
             Tok::Ident(name) => {
                 if *self.peek() == Tok::Op('(') {
                     self.next();
-                    let args = self.args()?;
-                    Ok(Expr::Call { name, args, line })
+                    self.deeper()?;
+                    let args = self.args();
+                    self.depth -= 1;
+                    Ok(Expr::Call { name, args: args?, line })
                 } else {
                     Ok(Expr::Var(name, line))
                 }
             }
             Tok::Op('(') => {
-                let e = self.expr()?;
+                self.deeper()?;
+                let e = self.expr();
+                self.depth -= 1;
+                let e = e?;
                 self.expect_op(')')?;
                 Ok(e)
             }

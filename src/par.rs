@@ -45,11 +45,7 @@ pub fn warm() {
 pub fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("PATINA_THREADS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map(|x| x.get()).unwrap_or(4))
-            .clamp(1, 64)
+        std::env::var("PATINA_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map(|x| x.get()).unwrap_or(4)).clamp(1, 64)
     })
 }
 

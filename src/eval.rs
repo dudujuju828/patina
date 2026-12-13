@@ -443,12 +443,20 @@ impl Ctx {
         let num = |i: usize, d: f32| -> Result<f32, String> {
             match &a[i] {
                 None => Ok(d),
-                Some(Value::Num(x)) => Ok(*x),
+                Some(Value::Num(x)) if x.is_finite() => Ok(*x),
+                Some(Value::Num(x)) => Err(format!("'{}' is {x}; it must be a finite number", params[i])),
                 Some(v) => Err(format!("'{}' must be a number, got a {}", params[i], v.type_name())),
             }
         };
         let need = |i: usize| -> Result<&Value, String> { a[i].as_ref().ok_or_else(|| format!("needs '{}'", params[i])) };
-        let freq = |scale: f32, s: f32| -> i32 { ((scale * s).round().clamp(1.0, 4096.0)) as i32 };
+        let freq = |scale: f32, s: f32| -> i32 {
+            let f = (scale * s).round();
+            if f.is_finite() {
+                f.clamp(1.0, 4096.0) as i32
+            } else {
+                1
+            }
+        };
         let fieldv = |me: &Ctx, i: usize, d: f32| -> Result<Field, String> {
             match &a[i] {
                 None => Ok(Arc::new(par::map(n * n, |_| d))),
@@ -506,7 +514,7 @@ impl Ctx {
                 Value::Field(Arc::new(f))
             }
             "stripes" => {
-                let fr = num(0, 8.0)?.round().max(1.0) as i32;
+                let fr = num(0, 8.0)?.round().clamp(1.0, 4096.0) as i32;
                 let along_y = dir_y(&a[1], "x")?;
                 Value::Field(Arc::new(noise::par_fill(n, |u, v| noise::stripes(u, v, fr, along_y))))
             }
@@ -541,15 +549,18 @@ impl Ctx {
             }
             "clamp" => {
                 let (lo, hi) = (num(1, 0.0)?, num(2, 1.0)?);
-                map1(&self.field(need(0)?, "f")?, &|x| x.clamp(lo, hi))
+                if lo > hi {
+                    return Err(format!("lo ({lo}) is above hi ({hi}); swap them"));
+                }
+                map1(&self.field(need(0)?, "f")?, &|x| x.max(lo).min(hi))
             }
             "blur" => {
-                let r = ((num(1, 0.01)? * n as f32).round() as usize).max(1);
+                let r = ((num(1, 0.01)?.clamp(0.0, 1.0) * n as f32).round() as usize).clamp(1, n.max(2) / 2);
                 Value::Field(Arc::new(noise::blur(&self.field(need(0)?, "f")?, n, r)))
             }
             "cavity" | "peaks" => {
                 let f = self.field(need(0)?, "f")?;
-                let r = ((num(1, 0.03)? * n as f32).round() as usize).max(1);
+                let r = ((num(1, 0.03)?.clamp(0.0, 1.0) * n as f32).round() as usize).clamp(1, n.max(2) / 2);
                 let b = noise::blur(&f, n, r);
                 let sign = if name == "cavity" { 1.0 } else { -1.0 };
                 let d = par::map(n * n, |k| (sign * (b[k] - f[k])).max(0.0));

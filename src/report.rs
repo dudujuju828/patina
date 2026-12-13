@@ -259,15 +259,30 @@ pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
     let valid_albedo = if nonmetal == 0 { 1.0 } else { ok as f32 / nonmetal as f32 };
     let bad = 1.0 - valid_albedo;
     if bad > 0.10 {
-        diags.push(Diag { sev: Severity::Error, code: "albedo_range", msg: format!("{:.0}% of non-metal colour is outside sRGB 30..240 (too dark or too bright to be a real surface); brighten the darkest ramp stop or darken the brightest", bad * 100.0) });
+        diags.push(Diag {
+            sev: Severity::Error,
+            code: "albedo_range",
+            msg: format!(
+                "{:.0}% of non-metal colour is outside sRGB 30..240 (too dark or too bright to be a real surface); brighten the darkest ramp stop or darken the brightest",
+                bad * 100.0
+            ),
+        });
     } else if bad > 0.01 {
         diags.push(Diag { sev: Severity::Warn, code: "albedo_range", msg: format!("{:.1}% of non-metal colour is outside sRGB 30..240", bad * 100.0) });
     }
 
     if metal_partial > 0.25 {
-        diags.push(Diag { sev: Severity::Error, code: "metal_partial", msg: format!("{:.0}% of the surface is part-metal (0.1..0.9); real surfaces are metal or not, so use 0 or 1 and blend only at edges", metal_partial * 100.0) });
+        diags.push(Diag {
+            sev: Severity::Error,
+            code: "metal_partial",
+            msg: format!("{:.0}% of the surface is part-metal (0.1..0.9); real surfaces are metal or not, so use 0 or 1 and blend only at edges", metal_partial * 100.0),
+        });
     } else if metal_partial > 0.05 {
-        diags.push(Diag { sev: Severity::Warn, code: "metal_partial", msg: format!("{:.0}% of the surface is part-metal; fine at rust edges, wrong over large areas", metal_partial * 100.0) });
+        diags.push(Diag {
+            sev: Severity::Warn,
+            code: "metal_partial",
+            msg: format!("{:.0}% of the surface is part-metal; fine at rust edges, wrong over large areas", metal_partial * 100.0),
+        });
     }
 
     if rough.p01 < 0.02 {
@@ -294,7 +309,11 @@ pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
         let (rs, cnt) = stats_masked(&m.rough, keep);
         let share = cnt as f32 / Grid::new(n).len() as f32;
         if share < 0.05 {
-            diags.push(Diag { sev: Severity::Note, code: "kind_hidden", msg: format!("layers cover {:.0}% of the {}, so its range checks were skipped", (1.0 - share) * 100.0, m.kind) });
+            diags.push(Diag {
+                sev: Severity::Note,
+                code: "kind_hidden",
+                msg: format!("layers cover {:.0}% of the {}, so its range checks were skipped", (1.0 - share) * 100.0, m.kind),
+            });
         } else {
             let r = rs.mean;
             let l = stats_masked(&lums, keep).0.mean;
@@ -305,7 +324,11 @@ pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
                 diags.push(Diag { sev: Severity::Warn, code: "kind_rough", msg: format!("{} usually has roughness {rlo:.2}..{rhi:.2}; this averages {r:.2}{scope}", m.kind) });
             }
             if l < llo || l > lhi {
-                diags.push(Diag { sev: Severity::Warn, code: "kind_albedo", msg: format!("{} usually has mean brightness {llo:.0}..{lhi:.0} (sRGB); this is {l:.0}{scope}", m.kind) });
+                diags.push(Diag {
+                    sev: Severity::Warn,
+                    code: "kind_albedo",
+                    msg: format!("{} usually has mean brightness {llo:.0}..{lhi:.0} (sRGB); this is {l:.0}{scope}", m.kind),
+                });
             }
             if metal && mm < 0.8 {
                 diags.push(Diag { sev: Severity::Warn, code: "kind_metal", msg: format!("{} should be metal (metal=1); this averages {mm:.2}{scope}", m.kind) });
@@ -314,11 +337,19 @@ pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
                 diags.push(Diag { sev: Severity::Warn, code: "kind_metal", msg: format!("{} is not a metal, but metal averages {mm:.2}{scope}", m.kind) });
             }
             if sp > smax {
-                diags.push(Diag { sev: Severity::Warn, code: "kind_saturation", msg: format!("{} is rarely this saturated (top 1% saturation {sp:.2}, usual max {smax:.2}){scope}", m.kind) });
+                diags.push(Diag {
+                    sev: Severity::Warn,
+                    code: "kind_saturation",
+                    msg: format!("{} is rarely this saturated (top 1% saturation {sp:.2}, usual max {smax:.2}){scope}", m.kind),
+                });
             }
         }
     } else {
-        diags.push(Diag { sev: Severity::Note, code: "unknown_kind", msg: format!("kind \"{}\" has no range checks yet{}", m.kind, crate::eval::suggest(&m.kind, known_kinds().into_iter())) });
+        diags.push(Diag {
+            sev: Severity::Note,
+            code: "unknown_kind",
+            msg: format!("kind \"{}\" has no range checks yet{}", m.kind, crate::eval::suggest(&m.kind, known_kinds().into_iter())),
+        });
     }
 
     diags.sort_by(|a, b| b.sev.cmp(&a.sev));
@@ -347,7 +378,11 @@ impl Report {
         let mut s = format!("kind={kind}\n");
         s += &format!(
             "- color: L {:.0}..{:.0} mean {:.0} (sRGB)  sat<={:.2}  valid {:.1}%\n",
-            self.albedo_l.p01, self.albedo_l.p99, self.albedo_l.mean, self.sat_p99, self.valid_albedo * 100.0
+            self.albedo_l.p01,
+            self.albedo_l.p99,
+            self.albedo_l.mean,
+            self.sat_p99,
+            self.valid_albedo * 100.0
         );
         s += &format!("- rough: {:.2}..{:.2} mean {:.2}\n", self.rough.p01, self.rough.p99, self.rough.mean);
         s += &format!("- metal: mean {:.2}  part-metal {:.1}%\n", self.metal_mean, self.metal_partial * 100.0);

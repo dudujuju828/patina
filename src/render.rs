@@ -72,11 +72,7 @@ fn sphere(m: &Material, normals: &[[f32; 3]], n: usize, light: &Light) -> Vec<f3
             let t = norm([phi.cos(), 0.0, -phi.sin()]);
             let b = cross(nrm, t);
             let tn = sample3(normals, n, u, v);
-            let nn = norm([
-                t[0] * tn[0] + b[0] * tn[1] + nrm[0] * tn[2],
-                t[1] * tn[0] + b[1] * tn[1] + nrm[1] * tn[2],
-                t[2] * tn[0] + b[2] * tn[1] + nrm[2] * tn[2],
-            ]);
+            let nn = norm([t[0] * tn[0] + b[0] * tn[1] + nrm[0] * tn[2], t[1] * tn[0] + b[1] * tn[1] + nrm[1] * tn[2], t[2] * tn[0] + b[2] * tn[1] + nrm[2] * tn[2]]);
             let c = sample3(&m.color, n, u, v);
             let albedo = [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2])];
             let rough = sample(&m.rough, n, u, v).clamp(0.03, 1.0);
@@ -115,12 +111,7 @@ pub fn preview(m: &Material, normals: &[[f32; 3]], n: usize) -> (usize, usize, V
             let k = ((y as f32 * step) as usize).min(n - 1) * n + ((x as f32 * step) as usize).min(n - 1);
             let c = m.color[k];
             let nm = normals[k];
-            let px = [
-                c,
-                [m.rough[k]; 3],
-                [m.height[k]; 3],
-                [nm[0] * 0.5 + 0.5, nm[1] * 0.5 + 0.5, nm[2] * 0.5 + 0.5],
-            ];
+            let px = [c, [m.rough[k]; 3], [m.height[k]; 3], [nm[0] * 0.5 + 0.5, nm[1] * 0.5 + 0.5, nm[2] * 0.5 + 0.5]];
             for (panel, v) in px.iter().enumerate() {
                 let o = (y * w + panel * PANEL + x) * 3;
                 out[o..o + 3].copy_from_slice(v);
