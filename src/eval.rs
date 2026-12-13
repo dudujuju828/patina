@@ -141,6 +141,7 @@ pub const BUILTINS: &[(&str, &[&str])] = &[
     ("remap", &["f", "lo", "hi"]),
     ("levels", &["f", "lo", "hi"]),
     ("threshold", &["f", "t", "soft"]),
+    ("cover", &["mask", "share", "soft"]),
     ("contrast", &["f", "k"]),
     ("pow", &["f", "e"]),
     ("clamp", &["f", "lo", "hi"]),
@@ -590,6 +591,19 @@ impl Ctx {
                     _ => (Word::Piece, 0.0, num(0, 0.0)? as u32),
                 };
                 Value::Mask(Arc::new(Mask::Word(word, param, seed)))
+            }
+            "cover" => {
+                let share = num(1, 0.3)?.clamp(0.0, 1.0);
+                let soft = num(2, 0.05)?.clamp(1e-4, 1.0);
+                match need(0)? {
+                    // A pattern: pick the threshold here, on the tile.
+                    Value::Field(f) => {
+                        let t = crate::surface::quantile_for(&mut f.to_vec(), share);
+                        Value::Field(Arc::new(par::map(n * n, |k| MapOp::Threshold(t, soft).apply(f[k]))))
+                    }
+                    Value::Mask(m) => Value::Mask(Arc::new(Mask::Cover(m.clone(), share, soft))),
+                    other => return Err(format!("cover() takes a field or surface mask, got a {}", other.type_name())),
+                }
             }
             "blur" => {
                 let r = ((num(1, 0.01)?.clamp(0.0, 1.0) * n as f32).round() as usize).clamp(1, n.max(2) / 2);

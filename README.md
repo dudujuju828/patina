@@ -150,14 +150,30 @@ at these sizes) is simpler than Patina's `stone()`, and Patina's time includes i
 evaluates its nodes exactly at every texel, while Patina samples a tile computed once at
 `--material-size`.
 
-## For agents: a resident server
+## For agents
+
+### Make a whole model: the `make-model` skill
+
+[`skills/make-model/SKILL.md`](skills/make-model/SKILL.md) is an agent skill that takes a description
+("a weathered wooden crate with iron corner brackets") to a finished, textured `.glb` using only
+[Sculta](https://github.com/wrong-nebula/sculta) for the shape and Patina for the materials: plan the
+real size and the parts, build and check the shape from Sculta's render, `patina inspect` the export,
+write materials that put weathering where the shape says, check the preview, and finish with a
+picture. To install it for Claude Code, copy the folder to `~/.claude/skills/make-model/` (or a
+project's `.claude/skills/`) and make sure `sculta` and `patina` are on PATH.
+
+### A resident server (MCP)
 
 ```bash
-claude mcp add patina -- /path/to/patina serve      # or any MCP client: command "patina", args ["serve"]
+claude mcp add --scope user patina -- /path/to/patina serve   # or any MCP client: command "patina", args ["serve"]
 ```
 
+Point it at a copy of the binary outside `target/` if you also build Patina, so a running server does
+not lock the file you are rebuilding.
+
 `patina serve` speaks the Model Context Protocol on stdin/stdout. Tools: `patina_spec`, `patina_check`
-(report plus the preview as an image, writes nothing), `patina_bake` and `patina_apply`. The server keeps
+(report plus the preview as an image, writes nothing), `patina_bake` and `patina_apply` (report plus
+the preview of the textured model as an image). The server keeps
 every computed step between calls, keyed by its exact inputs, so an edit recomputes only the steps that
 the edited line feeds. Measured on `mossy_stone.pat` at 512 px (20-thread desktop, round trip including
 JSON):
@@ -179,7 +195,8 @@ For a person editing by hand, `patina watch file.pat --out DIR` does the same on
 |---|---|
 | `patina eval FILE [--out DIR] [--size PX] [--tile M] [--json] [--no-strict] [--no-preview] [--fast]` | Bake maps + preview, print the report |
 | `patina check FILE [--json]` | Report only, write nothing (the fast loop) |
-| `patina apply MODEL.glb --map PART=FILE [--map ...] [--out OUT.glb] [--size PX] [--material-size PX]` | Texture a model's parts (surface words measured on it) |
+| `patina inspect MODEL.glb [--json]` | The model's parts (the names `--map` takes), sizes, heights and UVs |
+| `patina apply MODEL.glb --map PART=FILE [--map ...] [--out OUT.glb] [--size PX] [--material-size PX] [--no-preview] [--picture P.png]` | Texture a model's parts (surface words measured on it); writes `OUT_preview.png`, and with `--picture` one plain view for a catalogue |
 | `patina serve` | MCP server for agents, with the step cache |
 | `patina watch FILE [--out DIR]` | Re-run on every save, reusing unchanged steps |
 | `patina bench FILE` | Timings at 256, 512, 1024 and 2048 px |

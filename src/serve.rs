@@ -76,8 +76,9 @@ fn tools() -> Json {
                     ]),
                 ),
                 ("size", int("Baked texture size per part (default 1024).")),
-                ("material_size", int("Size the materials are evaluated at (default 1024).")),
+                ("material_size", int("Size the materials are evaluated at (default: chosen from the parts' texel density, 1024 or 2048).")),
                 ("fast", bl("Store textures uncompressed: faster, larger file (default false).")),
+                ("preview", bl("Return a picture of the textured model: two views, and the same views with each layer in its own colour (default true).")),
             ],
             &["model", "maps"],
         ),
@@ -154,15 +155,34 @@ fn call(name: &str, args: &Json, cache: &mut Cache) -> Result<(Vec<Json>, bool),
                 _ => return Err("'maps' must be an object: {\"PartName\": \"script or file.pat\"}".into()),
             }
             let size = n("size").unwrap_or(1024.0);
-            let msize = n("material_size").unwrap_or(1024.0);
-            if !(16.0..=8192.0).contains(&size) || !(16.0..=8192.0).contains(&msize) {
+            let msize = n("material_size").unwrap_or(0.0);
+            if !(16.0..=8192.0).contains(&size) || (msize != 0.0 && !(16.0..=8192.0).contains(&msize)) {
                 return Err("sizes must be between 16 and 8192".into());
             }
-            let job =
-                crate::apply::ApplyJob { model, out: out.clone(), maps, size: size as usize, material_size: msize as usize, strict: true, compress: !b("fast").unwrap_or(false) };
+            let job = crate::apply::ApplyJob {
+                model,
+                out: out.clone(),
+                maps,
+                size: size as usize,
+                material_size: msize as usize,
+                strict: true,
+                compress: !b("fast").unwrap_or(false),
+                preview: b("preview").unwrap_or(true),
+                picture: false,
+            };
             cache.trim(engine::cache_budget());
             match crate::apply::apply(&job, cache) {
-                Ok(r) => Ok((vec![text_content(r.json(&out))], false)),
+                Ok(r) => {
+                    let mut content = vec![text_content(r.json(&out))];
+                    if let Some(pv) = &r.preview {
+                        content.push(Json::Obj(vec![
+                            ("type".into(), Json::Str("image".into())),
+                            ("data".into(), Json::Str(json::base64(&pv.png))),
+                            ("mimeType".into(), Json::Str("image/png".into())),
+                        ]));
+                    }
+                    Ok((content, false))
+                }
                 Err(e) => Ok((vec![text_content(format!("{{\"ok\":false,\"error\":\"{}\"}}", engine::esc(&e)))], true)),
             }
         }

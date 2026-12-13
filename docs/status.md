@@ -2,6 +2,29 @@
 
 Progress against [ideal.md](ideal.md). Newest first.
 
+## 0.5.0 — agents test it, and a skill that makes whole models (13 December 2026)
+
+![A crate made from one sentence by an agent following skills/make-model: Sculta shape, Patina materials.](images/crate_picture.png)
+
+- [x] **Agent-loop test** ([agent_test.md](agent_test.md)): four fresh agents, four real models, only
+      the CLI and its help. Round 2, after the fixes below: 10 applies down to 7, coverage on target at
+      the first apply that ran in every brief (one in four before).
+- [x] **`apply` writes a preview** (`src/view.rs`, a software rasteriser, about 50 ms): the textured
+      model from two sides, and each layer painted in a colour the report names. `patina_apply` returns
+      it as an image. `--picture` adds one plain, evenly lit view for a catalogue.
+- [x] **`cover(mask, share)`**: the threshold that makes a mask cover that share of each part, measured
+      on the part. Says so when a mask is too flat to reach it.
+- [x] **`patina inspect model.glb`**: part names, triangles, UVs, sizes and heights in metres.
+- [x] Material size chosen from the parts' texel density; the softness warning only where it shows.
+- [x] Layer coverage is the mask's own share even where a later layer hides it (it was the visible
+      share, which disagreed with `cover()`).
+- [x] `black_iron()` and a `scale` kind (dark oxide on forged iron, a non-metal); `rust()` colours;
+      the spec states each word's range, coverage, `layer`, `wet`, the report and the kind ranges.
+- [x] **[`skills/make-model`](../skills/make-model/SKILL.md)**: an agent skill that goes from a
+      description to a textured `.glb` with Sculta and Patina only. Tested on a fresh agent (a crate:
+      20 planks, 8 brackets, 9 tool calls after reading the specs).
+- Not yet: a granite recipe; the material checks in the `apply` report; a per-part material size.
+
 ## 0.4.0 — sheltered places (13 December 2026)
 
 ![examples/old_bench.pat: moss where the solids of a bench meet.](images/bench_sheltered.jpg)
@@ -127,8 +150,7 @@ about 0.25 s.
 
 ## Next
 
-1. **Agent loop test**: give an agent only `patina spec` and a set of target descriptions; record
-   attempts, tokens and pass rate (benchmark §2.6).
+1. **Agent loop, wider**: more briefs and models, run after every release; track calls and pass rate.
 2. **Photo matching**: compare a material's maps and lit renders with a CC0 scanned material
    (benchmark §2.1).
 3. **Mesh-aware masks**: compute orientation, curvature and occlusion on the mesh during `apply` and

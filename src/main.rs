@@ -18,21 +18,27 @@ mod render;
 mod report;
 mod serve;
 mod surface;
+mod view;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "patina 0.1.0: procedural PBR materials for AI agents
+const USAGE: &str = "procedural PBR materials for AI agents
 
 USAGE:
   patina eval  <file.pat|-> [--out DIR] [--size PX] [--tile M] [--json] [--no-strict] [--no-preview]
   patina check <file.pat|-> [--size PX] [--tile M] [--json]     report only, write nothing
   patina apply <model.glb> --map PART=file.pat [--map ...] [--out out.glb] [--size PX] [--material-size PX]
-                                                                  put materials on a model's parts (by node,
-                                                                  mesh or material name; * = the rest)
+               [--preview FILE.png | --no-preview] [--picture FILE.png]   put materials on a model's parts (by node,
+                                                                  mesh or material name; * = the rest) and
+                                                                  write <out>_preview.png: look at it.
+                                                                  --picture: one plain catalogue view, 1024 px
+  patina inspect <model.glb> [--json]                             the model's parts (names for --map), sizes,
+                                                                  heights and whether each has UVs
   patina watch <file.pat> [--out DIR]                             re-run on every save, reusing unchanged steps
-  patina serve                                                    MCP server for agents (stdin/stdout)
+  patina serve                                                    MCP server for agents (stdin/stdout): tools
+                                                                  patina_spec, _check, _bake, _apply
   patina bench <file.pat|-> [--tile M]                           timings at 256 to 2048 px
   patina spec                                                     the whole language on one screen
   patina prelude                                                  the built-in recipes (stone, moss, bark...)
@@ -54,6 +60,8 @@ struct Opts {
     compress: bool,
     maps: Vec<String>,
     material_size: Option<usize>,
+    preview_path: Option<PathBuf>,
+    picture: Option<PathBuf>,
     out_set: bool,
     size_set: bool,
 }
@@ -74,6 +82,8 @@ fn parse_args() -> Result<Opts, String> {
         compress: true,
         maps: Vec::new(),
         material_size: None,
+        preview_path: None,
+        picture: None,
         out_set: false,
         size_set: false,
     };
@@ -97,6 +107,11 @@ fn parse_args() -> Result<Opts, String> {
             "--no-strict" => o.strict = false,
             "--strict" => o.strict = true,
             "--no-preview" => o.preview = false,
+            "--picture" => o.picture = Some(PathBuf::from(args.next().ok_or("--picture needs a .png path")?)),
+            "--preview" => {
+                o.preview_path = Some(PathBuf::from(args.next().ok_or("--preview needs a .png path")?));
+                o.preview = true;
+            }
             "--profile" => o.profile = true,
             "--fast" => o.compress = false,
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -154,7 +169,7 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "--version" | "-V" | "version" => {
-            println!("patina 0.1.0");
+            println!("patina {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
         "eval" | "check" => {
@@ -179,6 +194,11 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::from(out.exit_code()))
         }
         "watch" => watch(&o),
+        "inspect" => {
+            let model = PathBuf::from(o.file.clone().ok_or("inspect needs a .glb model")?);
+            println!("{}", apply::inspect(&model, o.json)?.trim_end());
+            Ok(ExitCode::SUCCESS)
+        }
         "apply" => {
             let model = PathBuf::from(o.file.clone().ok_or("apply needs a .glb model")?);
             let mut maps = Vec::new();
@@ -199,12 +219,28 @@ fn run() -> Result<ExitCode, String> {
                 out: out.clone(),
                 maps,
                 size: if o.size_set { o.size } else { 1024 },
-                material_size: o.material_size.unwrap_or(1024),
+                material_size: o.material_size.unwrap_or(0),
                 strict: o.strict,
                 compress: o.compress,
+                preview: o.preview,
+                picture: o.picture.is_some(),
             };
             match apply::apply(&job, &mut eval::Cache::default()) {
-                Ok(r) => {
+                Ok(mut r) => {
+                    if let Some(pv) = &r.preview {
+                        let path = o.preview_path.clone().unwrap_or_else(|| {
+                            let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
+                            out.with_file_name(format!("{stem}_preview.png"))
+                        });
+                        if o.preview {
+                            std::fs::write(&path, &pv.png).map_err(|e| format!("can't write the preview {}: {e}", path.display()))?;
+                            r.preview_path = Some(path);
+                        }
+                        if let (Some(pic), Some(path)) = (&pv.picture, &o.picture) {
+                            std::fs::write(path, pic).map_err(|e| format!("can't write the picture {}: {e}", path.display()))?;
+                            r.picture_path = Some(path.clone());
+                        }
+                    }
                     if o.json {
                         println!("{}", r.json(&out));
                     } else {
@@ -248,7 +284,7 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         _ => {
-            println!("{USAGE}");
+            println!("patina {}: {USAGE}", env!("CARGO_PKG_VERSION"));
             Ok(if o.cmd == "help" || o.cmd == "--help" || o.cmd == "-h" { ExitCode::SUCCESS } else { ExitCode::from(2) })
         }
     }

@@ -33,10 +33,14 @@ pub struct ApplyJob {
     pub maps: Vec<PartMap>,
     /// Baked texture size per part, in pixels.
     pub size: usize,
-    /// Size the materials are evaluated at.
+    /// Size the materials are evaluated at; 0 = chosen from the parts' texel density (1024 or 2048).
     pub material_size: usize,
     pub strict: bool,
     pub compress: bool,
+    /// Render a look at the textured model (see `view`).
+    pub preview: bool,
+    /// Also render one catalogue picture of it (plain background, one view, 1024 px).
+    pub picture: bool,
 }
 
 pub struct PartResult {
@@ -58,6 +62,31 @@ pub struct ApplyResult {
     pub unmatched: Vec<String>,
     pub warnings: Vec<String>,
     pub ms: [f64; 4], // evaluate, bake, encode, write
+    /// The preview PNG, the layer colours in it, and how long it took.
+    pub preview: Option<Preview>,
+    /// Where the CLI wrote the preview and the picture.
+    pub preview_path: Option<std::path::PathBuf>,
+    pub picture_path: Option<std::path::PathBuf>,
+}
+
+pub struct Preview {
+    pub png: Vec<u8>,
+    /// The catalogue picture, if asked for.
+    pub picture: Option<Vec<u8>>,
+    pub legend: Vec<(String, &'static str)>,
+    pub ms: f64,
+}
+
+impl Preview {
+    pub fn describe(&self) -> String {
+        let mut s = format!("two views of the textured model ({:.0}ms)", self.ms);
+        if !self.legend.is_empty() {
+            s += "; bottom row: the same views with each layer in its colour (";
+            s += &self.legend.iter().map(|(l, c)| format!("{c} = {l}")).collect::<Vec<_>>().join(", ");
+            s += ")";
+        }
+        s
+    }
 }
 
 impl ApplyResult {
@@ -84,6 +113,15 @@ impl ApplyResult {
         }
         if !self.unmatched.is_empty() {
             s += &format!("- unchanged (no --map matched): {}\n", self.unmatched.join(", "));
+        }
+        if let Some(p) = &self.picture_path {
+            s += &format!("- picture {}: the model alone, one view, plain background\n", p.display().to_string().replace('\\', "/"));
+        }
+        if let (Some(pv), Some(_)) = (&self.preview, &self.preview_path) {
+            match &self.preview_path {
+                Some(p) => s += &format!("- preview {}: {}\n", p.display().to_string().replace('\\', "/"), pv.describe()),
+                None => s += &format!("- preview: {}\n", pv.describe()),
+            }
         }
         for w in &self.warnings {
             s += &format!("WARN {w}\n");
@@ -123,6 +161,16 @@ impl ApplyResult {
             ("parts", Json::Arr(parts)),
             ("unmatched", Json::Arr(self.unmatched.iter().map(|u| Json::Str(u.clone())).collect())),
             ("warnings", Json::Arr(self.warnings.iter().map(|u| Json::Str(u.clone())).collect())),
+            (
+                "preview",
+                match &self.preview {
+                    Some(pv) => Json::obj(vec![
+                        ("file", self.preview_path.as_ref().map_or(Json::Null, |p| Json::Str(p.display().to_string().replace('\\', "/")))),
+                        ("shows", Json::Str(pv.describe())),
+                    ]),
+                    None => Json::Null,
+                },
+            ),
             (
                 "ms",
                 Json::obj(vec![
@@ -185,6 +233,8 @@ struct Shader {
     words: Vec<Word>,
     /// Distances sheltered() is asked for.
     shelter: Vec<f32>,
+    /// cover() nodes, inner first: (key, inner mask, share).
+    covers: Vec<(usize, Arc<crate::surface::Mask>, f32)>,
     tile: f32,
     pieces: bool,
     /// The flat stand-in, for kind and texel-density reports.
@@ -236,7 +286,9 @@ impl Shader {
         let mut uses = Vec::new();
         tree.uses(&mut uses);
         let shelter = uses.iter().filter(|u| u.0 == Word::Sheltered).map(|u| u.1).collect();
-        Shader { label: label.to_string(), leaves, root, slots, words, shelter, tile: ev.tile, pieces: ev.project == "pieces", flat: ev.mat.clone() }
+        let mut covers = Vec::new();
+        tree.covers(&mut covers);
+        Shader { label: label.to_string(), leaves, root, slots, words, shelter, covers, tile: ev.tile, pieces: ev.project == "pieces", flat: ev.mat.clone() }
     }
 }
 
@@ -262,9 +314,15 @@ struct Texel<'a> {
     /// Index of the texel, for maps worked out per texel (sheltered).
     o: usize,
     geo: &'a Geo,
+    /// Thresholds of the shader's cover() nodes on this part, set inner first.
+    covers: &'a [(usize, std::sync::OnceLock<f32>)],
 }
 
 impl Point for Texel<'_> {
+    fn cover(&self, key: usize) -> Option<f32> {
+        self.covers.iter().find(|c| c.0 == key).and_then(|c| c.1.get().copied())
+    }
+
     fn tile(&self, f: &crate::material::Field) -> f32 {
         let mut v = 0.0;
         for pi in 0..3 {
@@ -349,7 +407,49 @@ impl Tap {
     }
 }
 
-fn shade(node: &Node, sh: &Shader, tx: &Texel, cov: &mut [f64]) -> Shade {
+/// The `soft` of the cover() node with this key, wherever it sits in the shader's tree.
+fn find_cover(node: &Node, key: usize) -> Option<f32> {
+    fn in_mask(m: &crate::surface::Mask, key: usize) -> Option<f32> {
+        use crate::surface::Mask as M;
+        match m {
+            M::Cover(a, _, soft) => {
+                if crate::surface::key(m) == key {
+                    Some(*soft)
+                } else {
+                    in_mask(a, key)
+                }
+            }
+            M::Bin(_, a, b) | M::Max(a, b) | M::Min(a, b) => in_mask(a, key).or_else(|| in_mask(b, key)),
+            M::Map(_, a) => in_mask(a, key),
+            M::Mix(a, b, t) => in_mask(a, key).or_else(|| in_mask(b, key)).or_else(|| in_mask(t, key)),
+            _ => None,
+        }
+    }
+    match node {
+        Node::Leaf(_) => None,
+        Node::Layer { base, top, mask, .. } => in_mask(mask, key).or_else(|| find_cover(top, key)).or_else(|| find_cover(base, key)),
+        Node::Wet { m, amount } => in_mask(amount, key).or_else(|| find_cover(m, key)),
+    }
+}
+
+/// The masks of the layers under a part of the tree that is hidden at this texel: counted (each
+/// layer's coverage is its own mask's share, as `cover()` aims at) without shading anything.
+fn count(node: &Node, tx: &Texel, cov: &mut [f64], ml: &mut [f32]) {
+    match node {
+        Node::Leaf(_) => {}
+        Node::Layer { base, top, mask, slot } => {
+            let m = mask.at(tx).clamp(0.0, 1.0);
+            cov[*slot] += m as f64;
+            ml[*slot] = m;
+            count(base, tx, cov, ml);
+            count(top, tx, cov, ml);
+        }
+        Node::Wet { m, .. } => count(m, tx, cov, ml),
+    }
+}
+
+/// Shade one texel. `cov` sums each layer's mask over the part; `ml` gets this texel's masks.
+fn shade(node: &Node, sh: &Shader, tx: &Texel, cov: &mut [f64], ml: &mut [f32]) -> Shade {
     match node {
         Node::Leaf(i) => {
             let l = &sh.leaves[*i];
@@ -392,14 +492,17 @@ fn shade(node: &Node, sh: &Shader, tx: &Texel, cov: &mut [f64]) -> Shade {
         Node::Layer { base, top, mask, slot } => {
             let m = mask.at(tx).clamp(0.0, 1.0);
             cov[*slot] += m as f64;
+            ml[*slot] = m;
             if m <= 0.0 {
-                return shade(base, sh, tx, cov);
+                count(top, tx, cov, ml);
+                return shade(base, sh, tx, cov, ml);
             }
-            let t = shade(top, sh, tx, cov);
+            let t = shade(top, sh, tx, cov, ml);
             if m >= 1.0 {
+                count(base, tx, cov, ml);
                 return t;
             }
-            let b = shade(base, sh, tx, cov);
+            let b = shade(base, sh, tx, cov, ml);
             let l = |x: f32, y: f32| x + (y - x) * m;
             Shade {
                 col: [l(b.col[0], t.col[0]), l(b.col[1], t.col[1]), l(b.col[2], t.col[2])],
@@ -410,7 +513,7 @@ fn shade(node: &Node, sh: &Shader, tx: &Texel, cov: &mut [f64]) -> Shade {
         }
         Node::Wet { m, amount } => {
             let a = amount.at(tx).clamp(0.0, 1.0);
-            let mut s = shade(m, sh, tx, cov);
+            let mut s = shade(m, sh, tx, cov, ml);
             let d = 1.0 - 0.35 * a;
             s.col = s.col.map(|c| c * d);
             s.rough *= 1.0 - 0.6 * a;
@@ -627,6 +730,9 @@ struct Baked {
     pieces: usize,
     /// Share of the part each layer covers (slot order).
     coverage: Vec<f32>,
+    view: Option<crate::view::ViewPart>,
+    /// Things to tell the user about this part's bake.
+    notes: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -755,7 +861,7 @@ fn shelter_map(r: usize, covered: &[bool], geom: &(dyn Fn(usize) -> ([f32; 3], [
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, ymin: f32, scene: Option<&crate::bvh::Bvh>) -> Result<Baked, String> {
+fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, ymin: f32, scene: Option<&crate::bvh::Bvh>, want_view: bool) -> Result<Baked, String> {
     let attrs = prim.get("attributes").ok_or("primitive has no attributes")?;
     let acc = |k: &str| attrs.get(k).and_then(|v| v.num()).map(|v| v as usize);
     if prim.get("mode").and_then(|m| m.num()).unwrap_or(4.0) != 4.0 {
@@ -964,47 +1070,88 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, y
     let mut cov: Vec<u8> = texel_tri.iter().map(|&t| u8::from(t != u32::MAX)).collect();
     let (ap, op, np) = (Ptr(albedo.as_mut_ptr()), Ptr(orm.as_mut_ptr()), Ptr(nrm.as_mut_ptr()));
     let slots = sh.slots.len();
+    let mut masks = vec![0.0f32; if want_view { r * r * slots } else { 0 }];
+    let mp = Ptr(masks.as_mut_ptr());
     let s = sh.leaves.first().map_or(1, |l| l.s);
     let tile = sh.tile;
+    let covers: Vec<(usize, std::sync::OnceLock<f32>)> = sh.covers.iter().map(|c| (c.0, std::sync::OnceLock::new())).collect();
+    // Everything a texel's shading needs, from its triangle and barycentrics.
+    let (geo_r, cov_r) = (&geo, &covers);
+    let (p, n, tan, idx, texel_tri, texel_bary) = (&p, &n, &tan, &idx, &texel_tri, &texel_bary);
+    let texel_at = move |o: usize| -> Option<(Texel<'_>, [f32; 3], f32)> {
+        let t = texel_tri[o];
+        if t == u32::MAX {
+            return None;
+        }
+        let t = t as usize;
+        let k = [idx[t * 3] as usize, idx[t * 3 + 1] as usize, idx[t * 3 + 2] as usize];
+        let [w0, w1] = texel_bary[o];
+        let w2 = 1.0 - w0 - w1;
+        let mixv = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| [a[0] * w0 + b[0] * w1 + c[0] * w2, a[1] * w0 + b[1] * w1 + c[1] * w2, a[2] * w0 + b[2] * w1 + c[2] * w2];
+        let wp = mixv(p[k[0]], p[k[1]], p[k[2]]);
+        let wn = norm(mixv(n[k[0]], n[k[1]], n[k[2]]));
+        let t3 = |i: usize| [tan[k[i]][0], tan[k[i]][1], tan[k[i]][2]];
+        let wt = mixv(t3(0), t3(1), t3(2));
+        let tw = tan[k[0]][3];
+        let piece = geo_r.piece_of_tri[t];
+        // Projection space: the world, or the piece's own frame (long side along x).
+        let (lp, ln) = if sh.pieces {
+            let (rot, c, off) = &geo_r.frames[piece as usize];
+            let d = sub(wp, *c);
+            ([dot(rot[0], d) + off[0], dot(rot[1], d) + off[1], dot(rot[2], d) + off[2]], [dot(rot[0], wn), dot(rot[1], wn), dot(rot[2], wn)])
+        } else {
+            (wp, wn)
+        };
+        // Triplanar weights: how much the surface faces each axis of projection space.
+        let (wx, wy, wz) = (ln[0].abs().powi(4), ln[1].abs().powi(4), ln[2].abs().powi(4));
+        let ws = (wx + wy + wz).max(1e-12);
+        // Texture coordinates per projection; "up" in the texture is +Y.
+        let uvs = [(lp[2] / tile, -lp[1] / tile), (lp[0] / tile, -lp[2] / tile), (lp[0] / tile, -lp[1] / tile)];
+        let tx = Texel { ln, w: [wx / ws, wy / ws, wz / ws], uv: uvs.map(|(u, v)| (u.rem_euclid(1.0), v.rem_euclid(1.0))), wp, wn, tri: t, piece, s, o, geo: geo_r, covers: cov_r };
+        Some((tx, wt, tw))
+    };
+    // cover(): the threshold that leaves `share` of the part's surface above it, inner covers first.
+    let mut notes = Vec::new();
+    for (i, (key, inner, share)) in sh.covers.iter().enumerate() {
+        let mut vals: Vec<f32> = par::map(r * r, |o| texel_at(o).map_or(f32::NAN, |(tx, ..)| inner.at(&tx))).into_iter().filter(|v| !v.is_nan()).collect();
+        let mut t = crate::surface::quantile_for(&mut vals, *share);
+        let lo = vals.iter().copied().fold(f32::MAX, f32::min);
+        if t <= lo && *share < 1.0 {
+            // The mask is flat (all at its lowest value) over more of the part than `share` leaves
+            // uncovered: cover only what rises above it, and say so.
+            let soft = match find_cover(&sh.root, *key) {
+                Some(s) => s,
+                None => 0.05,
+            };
+            t = lo + soft;
+            let above = vals.iter().filter(|&&v| v > lo).count() as f32 / vals.len().max(1) as f32;
+            notes.push(format!(
+                "{part}: cover(..., {share}) can reach only about {:.0}%: the mask is flat at {lo:.2} over the rest of the part, so add a pattern or another word to it",
+                above * 100.0
+            ));
+        }
+        let _ = covers[i].1.set(t);
+    }
     let sums = par::reduce(
         r,
         8,
         |y0, y1| {
-            let (ap, op, np) = (ap, op, np);
+            let (ap, op, np, mp) = (ap, op, np, mp);
             let mut acc = vec![0.0f64; slots];
+            let mut ml = vec![0.0f32; slots];
             for y in y0..y1 {
                 for x in 0..r {
                     let o = y * r + x;
-                    let t = texel_tri[o];
-                    if t == u32::MAX {
-                        continue;
+                    let Some((tx, wt, tw)) = texel_at(o) else { continue };
+                    let (wn, piece) = (tx.wn, tx.piece);
+                    if want_view {
+                        ml.fill(0.0);
                     }
-                    let t = t as usize;
-                    let k = [idx[t * 3] as usize, idx[t * 3 + 1] as usize, idx[t * 3 + 2] as usize];
-                    let [w0, w1] = texel_bary[o];
-                    let w2 = 1.0 - w0 - w1;
-                    let mixv = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| [a[0] * w0 + b[0] * w1 + c[0] * w2, a[1] * w0 + b[1] * w1 + c[1] * w2, a[2] * w0 + b[2] * w1 + c[2] * w2];
-                    let wp = mixv(p[k[0]], p[k[1]], p[k[2]]);
-                    let wn = norm(mixv(n[k[0]], n[k[1]], n[k[2]]));
-                    let t3 = |i: usize| [tan[k[i]][0], tan[k[i]][1], tan[k[i]][2]];
-                    let wt = mixv(t3(0), t3(1), t3(2));
-                    let tw = tan[k[0]][3];
-                    let piece = geo.piece_of_tri[t];
-                    // Projection space: the world, or the piece's own frame (long side along x).
-                    let (lp, ln) = if sh.pieces {
-                        let (rot, c, off) = &geo.frames[piece as usize];
-                        let d = sub(wp, *c);
-                        ([dot(rot[0], d) + off[0], dot(rot[1], d) + off[1], dot(rot[2], d) + off[2]], [dot(rot[0], wn), dot(rot[1], wn), dot(rot[2], wn)])
-                    } else {
-                        (wp, wn)
-                    };
-                    // Triplanar weights: how much the surface faces each axis of projection space.
-                    let (wx, wy, wz) = (ln[0].abs().powi(4), ln[1].abs().powi(4), ln[2].abs().powi(4));
-                    let ws = (wx + wy + wz).max(1e-12);
-                    // Texture coordinates per projection; "up" in the texture is +Y.
-                    let uvs = [(lp[2] / tile, -lp[1] / tile), (lp[0] / tile, -lp[2] / tile), (lp[0] / tile, -lp[1] / tile)];
-                    let tx = Texel { ln, w: [wx / ws, wy / ws, wz / ws], uv: uvs.map(|(u, v)| (u.rem_euclid(1.0), v.rem_euclid(1.0))), wp, wn, tri: t, piece, s, o, geo: &geo };
-                    let sd = shade(&sh.root, sh, &tx, &mut acc);
+                    let sd = shade(&sh.root, sh, &tx, &mut acc, &mut ml);
+                    if want_view {
+                        // SAFETY: each texel's slots are written by the one thread shading that row.
+                        unsafe { std::ptr::copy_nonoverlapping(ml.as_ptr(), mp.0.add(o * slots), slots) };
+                    }
                     let nw = if sh.pieces {
                         let rot = &geo.frames[piece as usize].0;
                         norm([
@@ -1105,31 +1252,155 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, y
     }
     let overlap = *overlaps.lock().unwrap() as f32 / covered.max(1) as f32;
     let pieces = geo.piece_of_tri.iter().max().map_or(0, |&m| m as usize + 1);
-    Ok(Baked { albedo, orm, normal: nrm, used: covered as f32 / (r * r) as f32, overlap, outside: outside as f32 / idx.len().max(1) as f32, tris, px_per_m, pieces, coverage })
+    let view = want_view.then(|| crate::view::ViewPart {
+        p: p.clone(),
+        n: n.clone(),
+        t: tan.clone(),
+        uv: (0..nv).map(|i| [uv[i * 2], uv[i * 2 + 1]]).collect(),
+        idx: idx.clone(),
+        r,
+        albedo: albedo.clone(),
+        orm: orm.clone(),
+        normal: nrm.clone(),
+        masks,
+        labels: sh.slots.clone(),
+    });
+    Ok(Baked {
+        albedo,
+        orm,
+        normal: nrm,
+        used: covered as f32 / (r * r) as f32,
+        overlap,
+        outside: outside as f32 / idx.len().max(1) as f32,
+        tris,
+        px_per_m,
+        pieces,
+        coverage,
+        view,
+        notes,
+    })
+}
+
+/// What a model holds, for choosing --map names and sizes: each part's name, triangles, UVs, size and
+/// height range (metres, Y up), and the whole model's size.
+pub fn inspect(path: &std::path::Path, json: bool) -> Result<String, String> {
+    let g = gltf::read(path)?;
+    let instances = gltf::mesh_instances(&g.json);
+    let meshes = g.json.get("meshes").map(|m| m.arr().to_vec()).unwrap_or_default();
+    let materials = g.json.get("materials").map(|m| m.arr().to_vec()).unwrap_or_default();
+    let (mut glo, mut ghi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let mut rows = Vec::new();
+    for (name, mi, world) in &instances {
+        let Some(mesh) = meshes.get(*mi) else { continue };
+        let mesh_name = mesh.get("name").and_then(|n| n.str()).unwrap_or("").to_string();
+        for prim in mesh.get("primitives").map(|p| p.arr().to_vec()).unwrap_or_default() {
+            let Ok(p) = world_positions(&g, &prim, world) else { continue };
+            let tris = match prim.get("indices").and_then(|v| v.num()) {
+                Some(i) => g.indices(i as usize).map(|v| v.len() / 3).unwrap_or(0),
+                None => p.len() / 3,
+            };
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for q in &p {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(q[k]);
+                    hi[k] = hi[k].max(q[k]);
+                }
+            }
+            for k in 0..3 {
+                glo[k] = glo[k].min(lo[k]);
+                ghi[k] = ghi[k].max(hi[k]);
+            }
+            let mat =
+                prim.get("material").and_then(|m| m.num()).and_then(|m| materials.get(m as usize)).and_then(|m| m.get("name")).and_then(|n| n.str()).unwrap_or("").to_string();
+            let uv = prim.get("attributes").and_then(|a| a.get("TEXCOORD_0")).is_some();
+            rows.push((name.clone(), mesh_name.clone(), mat, tris, uv, lo, hi));
+        }
+    }
+    if rows.is_empty() {
+        return Err("the model has no meshes".into());
+    }
+    let r2 = |x: f32| (x as f64 * 1000.0).round() / 1000.0;
+    if json {
+        let parts = rows
+            .iter()
+            .map(|(n, m, mat, t, uv, lo, hi)| {
+                Json::obj(vec![
+                    ("node", Json::Str(n.clone())),
+                    ("mesh", Json::Str(m.clone())),
+                    ("material", Json::Str(mat.clone())),
+                    ("triangles", Json::Num(*t as f64)),
+                    ("uvs", Json::Bool(*uv)),
+                    ("size_m", Json::Arr((0..3).map(|k| Json::Num(r2(hi[k] - lo[k]))).collect())),
+                    ("height_m", Json::Arr(vec![Json::Num(r2(lo[1] - glo[1])), Json::Num(r2(hi[1] - glo[1]))])),
+                ])
+            })
+            .collect();
+        return Ok(Json::obj(vec![("size_m", Json::Arr((0..3).map(|k| Json::Num(r2(ghi[k] - glo[k]))).collect())), ("parts", Json::Arr(parts))]).dump());
+    }
+    let mut s = format!(
+        "{}: {:.2} x {:.2} x {:.2} m (x wide, y tall, z deep), {} part{}\n",
+        path.display(),
+        ghi[0] - glo[0],
+        ghi[1] - glo[1],
+        ghi[2] - glo[2],
+        rows.len(),
+        if rows.len() == 1 { "" } else { "s" }
+    );
+    for (n, m, mat, t, uv, lo, hi) in &rows {
+        let mut names = vec![format!("'{n}'")];
+        if !m.is_empty() && m != n {
+            names.push(format!("mesh '{m}'"));
+        }
+        if !mat.is_empty() {
+            names.push(format!("material '{mat}'"));
+        }
+        s += &format!(
+            "- {}: {t} triangles, {}, {:.2} x {:.2} x {:.2} m, from {:.2} to {:.2} m above the lowest point\n",
+            names.join(", "),
+            if *uv { "has UVs" } else { "NO UVs (can't be textured until unwrapped)" },
+            hi[0] - lo[0],
+            hi[1] - lo[1],
+            hi[2] - lo[2],
+            lo[1] - glo[1],
+            hi[1] - glo[1]
+        );
+    }
+    Ok(s)
+}
+
+/// Texture pixels per metre per pixel of bake size: sqrt(UV area / surface area); 0 if unknown.
+fn uv_density(g: &Glb, prim: &Json, world: &Mat4) -> f32 {
+    let Ok(p) = world_positions(g, prim, world) else { return 0.0 };
+    let Some(ua) = prim.get("attributes").and_then(|a| a.get("TEXCOORD_0")).and_then(|v| v.num()) else { return 0.0 };
+    let Ok(uv) = g.floats(ua as usize, 2) else { return 0.0 };
+    let idx: Vec<u32> = match prim.get("indices").and_then(|v| v.num()) {
+        Some(i) => g.indices(i as usize).unwrap_or_default(),
+        None => (0..p.len() as u32).collect(),
+    };
+    let (mut wa, mut uva) = (0.0f64, 0.0f64);
+    for t in idx.chunks_exact(3) {
+        let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        if a >= p.len() || b >= p.len() || c >= p.len() || c * 2 + 1 >= uv.len() || a * 2 + 1 >= uv.len() || b * 2 + 1 >= uv.len() {
+            continue;
+        }
+        let f = cross(sub(p[b], p[a]), sub(p[c], p[a]));
+        wa += 0.5 * dot(f, f).sqrt() as f64;
+        uva += 0.5 * ((uv[b * 2] - uv[a * 2]) * (uv[c * 2 + 1] - uv[a * 2 + 1]) - (uv[c * 2] - uv[a * 2]) * (uv[b * 2 + 1] - uv[a * 2 + 1])).abs() as f64;
+    }
+    if wa > 0.0 && uva.is_finite() {
+        (uva / wa).sqrt() as f32
+    } else {
+        0.0
+    }
 }
 
 pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
     if job.maps.is_empty() {
         return Err("give at least one --map PART=script.pat (PART is a node, mesh or material name, or *)".into());
     }
-    let t0 = Instant::now();
     let mut g = gltf::read(&job.model)?;
-    let mut evs: Vec<Shader> = Vec::new();
-    for m in &job.maps {
-        if evs.iter().any(|e| e.label == m.label) {
-            continue;
-        }
-        let ev = engine::evaluate(&m.src, job.material_size, 1.0, cache).map_err(|e| format!("{}: {e}", m.label))?;
-        let rep = report::build(&ev.mat, job.material_size, &ev.layers);
-        if job.strict && rep.has_errors() {
-            return Err(format!("{} was refused by the strict checks, so nothing was written:\n{}", m.label, rep.text()));
-        }
-        evs.push(Shader::new(&ev, &m.label, job.material_size));
-    }
-    let eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     // Which primitives get which material.
-    let t1 = Instant::now();
     let instances = gltf::mesh_instances(&g.json);
     let meshes = g.json.get("meshes").map(|m| m.arr().to_vec()).unwrap_or_default();
     let materials = g.json.get("materials").map(|m| m.arr().to_vec()).unwrap_or_default();
@@ -1194,6 +1465,34 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
         }
     }
 
+    // Evaluate each script once, at a size that keeps up with the densest part it goes on.
+    let t_e = Instant::now();
+    let mut evs: Vec<Shader> = Vec::new();
+    for (mi, m) in job.maps.iter().enumerate() {
+        if evs.iter().any(|e| e.label == m.label) {
+            continue;
+        }
+        let density = tasks
+            .iter()
+            .filter(|t| job.maps[t.map].label == m.label || t.map == mi)
+            .map(|t| uv_density(&g, &meshes[t.mesh].get("primitives").unwrap().arr()[t.prim], &t.world) * job.size as f32)
+            .fold(0.0f32, f32::max);
+        let pick = |tile: f32| if job.material_size > 0 { job.material_size } else { ((density * tile).ceil() as usize).next_power_of_two().clamp(1024, 2048) };
+        let mut size = pick(1.0);
+        let mut ev = engine::evaluate(&m.src, size, 1.0, cache).map_err(|e| format!("{}: {e}", m.label))?;
+        if pick(ev.tile) != size {
+            size = pick(ev.tile);
+            ev = engine::evaluate(&m.src, size, 1.0, cache).map_err(|e| format!("{}: {e}", m.label))?;
+        }
+        let rep = report::build(&ev.mat, size, &ev.layers);
+        if job.strict && rep.has_errors() {
+            return Err(format!("{} was refused by the strict checks, so nothing was written:\n{}", m.label, rep.text()));
+        }
+        evs.push(Shader::new(&ev, &m.label, size));
+    }
+    let eval_ms = t_e.elapsed().as_secs_f64() * 1000.0;
+    let t1 = Instant::now();
+
     // The model's lowest point, for near_ground().
     let mut ymin = f32::MAX;
     for t in &tasks {
@@ -1239,7 +1538,7 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
                 sc.spawn(move || {
                     let prim = &meshes[t.mesh].get("primitives").unwrap().arr()[t.prim];
                     let ev = evs.iter().find(|e| e.label == job.maps[t.map].label).unwrap();
-                    bake(g, prim, &t.world, ev, job.size, &t.name, ymin, scene.as_ref())
+                    bake(g, prim, &t.world, ev, job.size, &t.name, ymin, scene.as_ref(), job.preview || job.picture)
                 })
             })
             .collect();
@@ -1256,18 +1555,34 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
             warnings.push(format!("{}: UV islands overlap on {:.0}% of the texture, so those surfaces share texture; unwrap it without overlaps", t.name, b.overlap * 100.0));
         }
         let mat_px = ev.flat.rough.len().isqrt() as f32 / ev.tile;
-        if b.px_per_m > mat_px * 1.5 {
+        // Past ~1500 px/m a material texel is under 0.7 mm: small parts bake denser than that (their
+        // few UVs get the whole bake), and forcing a bigger material for them only costs time.
+        if b.px_per_m > mat_px * 1.5 && mat_px < 1500.0 {
             warnings.push(format!(
-                "{}: the bake has {:.0} px/m but the material only {:.0} px/m, so it will look soft; raise --material-size to {}",
+                "{}: the bake has {:.0} px/m but the material only {:.0} px/m, so it will look soft; pass --material-size {} (or lower --size)",
                 t.name,
                 b.px_per_m,
                 mat_px,
                 ((b.px_per_m * ev.tile) as usize).next_power_of_two().min(8192)
             ));
         }
+        warnings.extend(b.notes.iter().cloned());
         baked.push(b);
     }
     let bake_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let preview = if job.preview || job.picture {
+        let tp = Instant::now();
+        let views: Vec<crate::view::ViewPart> = baked.iter_mut().filter_map(|b: &mut Baked| b.view.take()).collect();
+        let (w, h, img, legend) = crate::view::render(&views);
+        let png = png::encode(w, h, 3, false, &img, true);
+        let picture = job.picture.then(|| {
+            let (w, h, img) = crate::view::picture(&views, 1024);
+            png::encode(w, h, 3, false, &img, true)
+        });
+        Some(Preview { png, picture, legend, ms: tp.elapsed().as_secs_f64() * 1000.0 })
+    } else {
+        None
+    };
 
     // Encode every texture at once.
     let t2 = Instant::now();
@@ -1337,7 +1652,7 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
     }
     gltf::write(&job.out, &g)?;
     let write_ms = t3.elapsed().as_secs_f64() * 1000.0;
-    Ok(ApplyResult { parts, unmatched, warnings, ms: [eval_ms, bake_ms, encode_ms, write_ms] })
+    Ok(ApplyResult { parts, unmatched, warnings, ms: [eval_ms, bake_ms, encode_ms, write_ms], preview, preview_path: None, picture_path: None })
 }
 
 #[cfg(test)]
@@ -1409,6 +1724,8 @@ mod tests {
             material_size: 128,
             strict: true,
             compress: true,
+            preview: true,
+            picture: true,
         };
         let r = apply(&job, &mut Cache::default()).unwrap();
         assert_eq!(r.parts.len(), 1);
@@ -1441,6 +1758,8 @@ mod tests {
             material_size: 64,
             strict: true,
             compress: true,
+            preview: false,
+            picture: false,
         };
         let e = apply(&bad, &mut Cache::default()).err().unwrap();
         assert!(e.contains("Box") && e.contains("BoxMesh"), "{e}");
@@ -1459,6 +1778,8 @@ mod tests {
             material_size: 64,
             strict: true,
             compress: false,
+            preview: false,
+            picture: false,
         };
         let r = apply(&job, &mut Cache::default()).unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -1493,6 +1814,48 @@ mod tests {
         assert!(e.contains("surface mask") && e.contains("exists only on a model"), "{e}");
         let e = engine::evaluate("project = \"boards\"\nout = stone()", 32, 1.0, &mut Cache::default()).err().unwrap();
         assert!(e.contains("\"world\"") && e.contains("\"pieces\""), "{e}");
+    }
+
+    #[test]
+    fn cover_hits_the_share_asked_for() {
+        let r = apply_cube("out = stone() | layer(moss(), cover(noise(4, octaves=3) * (0.5 + up()), 0.25))", 128);
+        let c = r.parts[0].layers[0].1;
+        assert!((c - 0.25).abs() < 0.02, "cover 0.25 gave {c}");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        // up() is flat at 0 on five of the cube's six faces: 50% can't be reached, and the report says so.
+        let r = apply_cube("out = stone() | layer(moss(), cover(up(), 0.5))", 128);
+        let c = r.parts[0].layers[0].1;
+        assert!(c < 0.2, "flat mask covered {c}");
+        assert!(r.warnings.iter().any(|w| w.contains("can reach only about 17%")), "{:?}", r.warnings);
+        // On a pattern alone, cover() works in check too.
+        let ev = engine::evaluate("out = stone() | layer(moss(), cover(noise(4), 0.3))", 128, 1.0, &mut Cache::default()).unwrap();
+        let c = ev.layers.first().map(|l| l.coverage).unwrap_or(-1.0);
+        assert!((c - 0.3).abs() < 0.03, "check coverage {c}");
+    }
+
+    #[test]
+    fn preview_shows_the_model() {
+        let dir = std::env::temp_dir().join(format!("patina_preview_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        cube_glb(&dir.join("cube.glb"));
+        let job = ApplyJob {
+            model: dir.join("cube.glb"),
+            out: dir.join("out.glb"),
+            maps: vec![PartMap { part: "*".into(), src: "out = stone() | layer(moss(), up())".into(), label: "t".into() }],
+            size: 64,
+            material_size: 64,
+            strict: true,
+            compress: false,
+            preview: true,
+            picture: true,
+        };
+        let r = apply(&job, &mut Cache::default()).unwrap();
+        let pv = r.preview.expect("a preview");
+        assert_eq!(&pv.png[1..4], b"PNG");
+        assert_eq!(pv.legend.len(), 1);
+        assert!(pv.describe().contains("red = moss by up"), "{}", pv.describe());
+        assert_eq!(&pv.picture.as_ref().expect("a picture")[1..4], b"PNG");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1598,6 +1961,8 @@ mod tests {
                 material_size: 32,
                 strict: true,
                 compress: false,
+                preview: false,
+                picture: false,
             };
             let t = Instant::now();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(&job, &mut cache))) {

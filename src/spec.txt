@@ -2,31 +2,48 @@ Patina (procedural PBR materials; text in, maps + report out; every pattern tile
 Statements: `name = expr` or `def name(a, b=1) = expr`. # starts a comment. `out` (or the last assignment) is exported.
 Expr: numbers, "strings", "#hex" colours, + - * / (fields and colours broadcast), a | f(x) means f(a, x).
 Continue a line with a trailing operator or a leading |. Brackets may span lines. `tile` = metres per texture (1).
-Patterns (scale = repeats across the tile; sx/sy stretch it):
+Patterns (scale = repeats across the tile, so with tile = 1 m, scale=4 gives features about 25 cm; sx/sy stretch it):
   noise(scale=4, octaves=1, seed=0, gain=0.5, sx=1, sy=1)  ridged(...same)   smooth / sharp-crested fractal noise
   cells(scale=4, seed, jitter=1, sx, sy) one random tone per cell   voronoi(...) distance to cell centre
   cracks(scale=4, width=0.06, seed, jitter, sx, sy) 1 on the lines between cells   stripes(freq=8, dir="x")
   gradient(dir="y")  (does NOT tile: strict mode refuses it)
 Field ops: invert(f) remap(f,lo,hi) levels(f,lo,hi) threshold(f,t=0.5,soft=0.05) contrast(f,k) pow(f,e) clamp(f,lo,hi)
+  cover(f, share=0.3, soft=0.05) = threshold(f) at the level that leaves `share` (0..1) of the surface covered;
+    on a model it is measured on each part, so `layer(moss(), cover(where, 0.25))` puts moss on 25% of the part
   blur(f, radius=0.01) warp(f, by, amount=0.05) cavity(f, radius=0.03) peaks(f, radius) max(a,b) min(a,b) mix(a,b,t)
   cavity = where f is lower than its surroundings (crevices); peaks = higher (exposed edges).
 Colour: ramp(f, "#c0", "#c1", ...up to 8) rgb(r,g,b)   mix works on colours too.
 Material: material(color="#808080", rough=0.5, metal=0, height=0.5, normal=1, kind="")   any channel: number or field
-  layer(base, top, mask) wet(m, amount=0.5) color_of(m) rough_of(m) metal_of(m) height_of(m) mix(m1, m2, t)
-  kind enables range checks: stone moss bark plaster matte wood rust metal polished foliage
+  layer(base, top, mask): top shows where mask is 1, base where 0.   wet(m, amount=0.5): darkens colour by up to
+  35% and cuts roughness by up to 60% (amount: number, field or surface mask).   mix(m1, m2, t)
+  color_of(m) rough_of(m) metal_of(m) height_of(m) take one channel out as a field.
+  kind enables range checks (roughness, mean brightness 0..255): stone .55-1 45-200, moss .8-1 30-150, bark .7-1
+  25-140, plaster .75-1 100-240, matte .75-1 30-240, wood .4-.9 40-200, rust .7-1 35-160, metal (metallic) .05-.8
+  120-255, polished 0-.35 30-240, foliage .45-.95 25-140, scale .35-.85 20-110 (dark oxide on forged iron)
+  Metal is 0 or 1: bare metal is bright (metal kind); dark "black iron" is oxide scale, a non-metal (black_iron).
 Recipes (prelude): stone(scale=5,seed,dark,light,matte=0.88) moss(clump=0.03,seed,deep,lush,dry)
-  bark(plate=0.08,seed,dark,light,along=4) plaster(seed,dark,light,matte=0.92) iron(seed,dark,light,polish=0.35) rust(seed)
+  bark(plate=0.08,seed,dark,light,along=4) (plates `along` times longer up the texture = up the world: up a trunk)
+  plaster(seed,dark,light,matte=0.92) iron(seed,dark,light,polish=0.35) black_iron(seed,dark,light) rust(seed,dark,mid,light)
   leaves(leaf=0.06,seed,deep,mid,light) wood(ring=0.04,seed,light,dark) (grain along x)
-Surface words, measured on the model by `patina apply` (elsewhere they read 0, piece() 0.5):
-  up() facing up 0..1   edge(width=0.02) near convex edges   crevice(width=0.02) in inside corners and folds
-  near_ground(height=0.3) near the model's lowest point   piece(seed) one random value per separate piece
-  sheltered(distance=0.3) how much of the sky other surfaces (any part of the model) block within distance
-    metres: gaps between boards, under ledges, where one solid meets another. 0 in the open.
+Surface words, measured on the model by `patina apply` (elsewhere they read 0, piece() 0.5). Each is 0..1:
+  up()                    the normal's upward part: 1 on flat tops, 0.7 on 45-degree slopes, 0 on walls and undersides
+  edge(width=0.02)        1 on a sharp convex edge, fading smoothly to 0 at `width` metres from it
+  crevice(width=0.02)     the same for inside corners and folds (where a step meets a wall)
+  near_ground(height=0.3) 1 at the model's lowest point, fading to 0 at `height` metres above it
+  sheltered(distance=0.3) the share of the sky that other surfaces (any part of the model) block within
+                          `distance` metres: gaps between boards, under ledges, where one solid meets another
+  piece(seed)             one random value per separate piece (triangles connected through shared corners)
   Combine them with + - * max min mix threshold levels ... and patterns; use them as layer masks or wet amounts:
   out = rock | layer(moss(), (up() + crevice(0.05)) * noise(4, octaves=3) | threshold(0.4, soft=0.1))
   project = "world" (default: patterns fixed in the world, texture up = world up) or "pieces" (each separate
   piece in its own frame, long side along x, own offset: wood grain along every board, no two boards alike)
+Models: patina inspect model.glb lists the parts (names for --map), their sizes and heights in metres.
 Apply: patina apply model.glb --map Part=file.pat (node, mesh or material name; * = every other part)
+  Writes out.glb and out_preview.png: the textured model from two sides, and (with layers) the same views with
+  each layer in a colour the report names. Look at it. Report per part: triangles and separate pieces; "% of the
+  texture used" (UV space filled); px/m = texture pixels per metre of surface, of the bake (--size, default
+  1024) and of the material (chosen to keep up, 1024 or 2048; --material-size to force); each layer as
+  "kind by words": its mask averaged over the part's surface ("covers 25%" = a quarter of its area).
 Report: colour brightness/saturation/validity, roughness, metal, height, seam score, layer coverage, checks.
 Strict (default): errors (albedo outside sRGB 30..240 on >10%, part-metal on >25%, seam >3) write nothing, exit 3.
 Example:

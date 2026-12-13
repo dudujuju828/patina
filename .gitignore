@@ -1,3 +1,6 @@
 target/
 out/
 *.pdb
+
+# Where the tools are on one machine (see skills/make-model/SKILL.md)
+tools.local.md

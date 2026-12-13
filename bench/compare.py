@@ -28,5 +28,5 @@ print("| Size | Blender Cycles bake (process) | patina apply (process) | Faster 
 print("|---|---|---|---|")
 for size in sizes:
     b = wall([blender, "-b", "-P", "bench/blender_bake.py", "--", model, os.path.join(out, f"b{size}"), str(size), "1", "CPU"], 3)
-    p = wall([patina, "apply", model, "--map", "*=bench/stone_like.pat", "--size", str(size), "--material-size", str(size), "--out", os.path.join(out, f"p{size}.glb")], 5)
+    p = wall([patina, "apply", model, "--map", "*=bench/stone_like.pat", "--no-preview", "--size", str(size), "--material-size", str(size), "--out", os.path.join(out, f"p{size}.glb")], 5)
     print(f"| {size} px | {b[0]:.2f} s | {p[0] * 1000:.0f} ms | {b[0] / p[0]:.0f}x |")

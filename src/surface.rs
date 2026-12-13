@@ -102,12 +102,32 @@ pub enum Mask {
     Max(Arc<Mask>, Arc<Mask>),
     Min(Arc<Mask>, Arc<Mask>),
     Mix(Arc<Mask>, Arc<Mask>, Arc<Mask>),
+    /// cover(mask, share, soft): a threshold chosen on the model so the result covers `share` of the part.
+    Cover(Arc<Mask>, f32, f32),
+}
+
+/// Where a cover() node stands among a shader's covers: its address, used as a key while applying.
+pub fn key(m: &Mask) -> usize {
+    m as *const Mask as usize
+}
+
+/// The value at the (1 - share) quantile of `v`: thresholding there leaves about `share` above it.
+pub fn quantile_for(v: &mut [f32], share: f32) -> f32 {
+    if v.is_empty() {
+        return 0.5;
+    }
+    let k = (((1.0 - share) * v.len() as f32) as usize).min(v.len() - 1);
+    *v.select_nth_unstable_by(k, f32::total_cmp).1
 }
 
 /// What a mask needs from the point being shaded.
 pub trait Point {
     fn word(&self, w: Word, param: f32, seed: u32) -> f32;
     fn tile(&self, f: &Field) -> f32;
+    /// The threshold worked out on this part for the cover() node with this key.
+    fn cover(&self, _key: usize) -> Option<f32> {
+        None
+    }
 }
 
 impl Mask {
@@ -124,6 +144,10 @@ impl Mask {
                 let (x, y) = (a.at(p), b.at(p));
                 x + (y - x) * t.at(p)
             }
+            Mask::Cover(a, _, soft) => match p.cover(key(self)) {
+                Some(t) => MapOp::Threshold(t, *soft).apply(a.at(p)),
+                None => 0.0,
+            },
         }
     }
 
@@ -150,6 +174,40 @@ impl Mask {
                 let (x, y, t) = (a.on_tile(n), b.on_tile(n), t.on_tile(n));
                 Arc::new(crate::par::map(n * n, |k| x[k] + (y[k] - x[k]) * t[k]))
             }
+            Mask::Cover(a, share, soft) => {
+                let mut w = Vec::new();
+                a.words(&mut w);
+                if !w.is_empty() {
+                    // The words aren't there to measure: like them, read as 0.
+                    return Arc::new(vec![0.0; n * n]);
+                }
+                let x = a.on_tile(n);
+                let t = quantile_for(&mut x.to_vec(), *share);
+                Arc::new(crate::par::map(n * n, |k| MapOp::Threshold(t, *soft).apply(x[k])))
+            }
+        }
+    }
+
+    /// Every cover() node in the mask, inner ones first: (key, inner mask, share).
+    pub fn covers(&self, out: &mut Vec<(usize, Arc<Mask>, f32)>) {
+        match self {
+            Mask::Bin(_, a, b) | Mask::Max(a, b) | Mask::Min(a, b) => {
+                a.covers(out);
+                b.covers(out);
+            }
+            Mask::Map(_, a) => a.covers(out),
+            Mask::Mix(a, b, t) => {
+                a.covers(out);
+                b.covers(out);
+                t.covers(out);
+            }
+            Mask::Cover(a, share, _) => {
+                a.covers(out);
+                if !out.iter().any(|c| c.0 == key(self)) {
+                    out.push((key(self), a.clone(), *share));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -165,7 +223,7 @@ impl Mask {
                 a.uses(out);
                 b.uses(out);
             }
-            Mask::Map(_, a) => a.uses(out),
+            Mask::Map(_, a) | Mask::Cover(a, ..) => a.uses(out),
             Mask::Mix(a, b, t) => {
                 a.uses(out);
                 b.uses(out);
@@ -186,7 +244,7 @@ impl Mask {
                 a.words(out);
                 b.words(out);
             }
-            Mask::Map(_, a) => a.words(out),
+            Mask::Map(_, a) | Mask::Cover(a, ..) => a.words(out),
             Mask::Mix(a, b, t) => {
                 a.words(out);
                 b.words(out);
@@ -225,6 +283,21 @@ impl MatNode {
             MatNode::Wet { m, amount } => {
                 m.uses(out);
                 amount.uses(out);
+            }
+        }
+    }
+
+    pub fn covers(&self, out: &mut Vec<(usize, Arc<Mask>, f32)>) {
+        match self {
+            MatNode::Tile(_) => {}
+            MatNode::Layer { base, top, mask } => {
+                base.covers(out);
+                top.covers(out);
+                mask.covers(out);
+            }
+            MatNode::Wet { m, amount } => {
+                m.covers(out);
+                amount.covers(out);
             }
         }
     }

@@ -46,8 +46,8 @@ def iron(seed=21, dark="#9a9da1", light="#b4b7bb", polish=0.35) = material(
   kind = "metal")
 
 # Rust: rough, not metal, orange-brown blotches.
-def rust(seed=23) = material(
-  color = noise(tile * 10, octaves=5, seed=seed) | ramp("#4a2513", "#8a4420", "#a8642f"),
+def rust(seed=23, dark="#4a2513", mid="#8a4420", light="#a8642f") = material(
+  color = noise(tile * 10, octaves=5, seed=seed) | ramp(dark, mid, light),
   rough = 0.9,
   height = noise(tile * 14, octaves=4, seed=seed + 1),
   kind = "rust")
@@ -76,3 +76,13 @@ def wood(ring=0.04, seed=4, light="#c9a074", dark="#6a4528") = material(
     + noise(tile * 96, octaves=3, sx=0.03, seed=seed + 4) * 0.12,
   normal = 0.35,
   kind = "wood")
+
+# Black (forged) iron: the dark oxide scale that covers hot-worked iron. It is not bare metal (bare
+# metal reflects most light, so it is bright): scale is a dark, slightly sheened non-metal, with
+# hammer marks and a few bright worn flecks where bare iron shows through.
+def black_iron(seed=41, dark="#1e1f21", light="#3c3d40") = material(
+  color = (noise(tile * 6, octaves=4, seed=seed) * 0.6 + cells(tile * 14, seed=seed + 1) * 0.4) | ramp(dark, light),
+  rough = 0.55 + noise(tile * 10, octaves=3, seed=seed + 2) * 0.2,
+  height = cells(tile * 14, seed=seed + 1) * 0.5 + noise(tile * 30, octaves=3, seed=seed + 3) * 0.5,
+  normal = 0.6,
+  kind = "scale")

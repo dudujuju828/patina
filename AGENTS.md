@@ -15,16 +15,23 @@
    once: maps, then the material under two different lights. If it looks right under one light and
    wrong under the other, the colour has lighting painted into it or the roughness is off.
 
-5. To put materials on a model: `patina apply model.glb --map PartName=file.pat --json` (or the
-   `patina_apply` tool, where map values may be script text). Read `warnings`: overlapping UVs, UVs
-   outside 0..1, or a bake sharper than the material (raise `--material-size`). Parts need UVs; in
-   Sculta, end a part with `| unwrap()`.
+5. To put materials on a model: first `patina inspect model.glb` for its part names, sizes and
+   heights in metres, then `patina apply model.glb --map PartName=file.pat` (or the `patina_apply`
+   tool, where map values may be script text). Open the preview it writes (`<out>_preview.png`, or the
+   image `patina_apply` returns): the textured model from two sides, and below, each layer painted in
+   the colour the report names. Read the warnings: overlapping UVs, UVs outside 0..1, a mask too flat
+   for its `cover()`. Parts need UVs; in Sculta, end a part with `| unwrap()`. `--picture P.png` adds
+   one plain catalogue view.
 6. To place layers by shape, use surface words as masks: `up()`, `edge(w)`, `crevice(w)`,
    `near_ground(h)`, `piece(seed)`, `sheltered(d)` (where other parts of the model block the sky:
    the word for where separate solids meet). Each part's report lists every layer as "kind by words" with its
-   real coverage; tune thresholds against those numbers. For wood, planks or anything with a grain, set
+   real coverage. Wrap a mask in `cover(mask, share)` to have it cover that share of each part
+   (`cover(up() * noise(6), 0.25)` = a quarter), rather than tuning thresholds. For wood, planks or anything with a grain, set
    `project = "pieces"` so each separate piece gets its own frame. Members fused into one solid (a
    Sculta list that overlaps) count as one piece: keep them as separate parts or leave a gap.
+
+To make a whole model from a description with Sculta and Patina, follow
+[`skills/make-model/SKILL.md`](skills/make-model/SKILL.md).
 
 Conventions: sizes in recipes are metres; `tile` is the metres one texture covers (default 1, set with
 `--tile` or `tile = 2` in the script). Height 1.0 is 2% of the tile (2 cm on a 1 m tile) at
