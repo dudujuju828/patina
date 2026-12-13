@@ -60,6 +60,26 @@ WARN [kind_saturation] moss is rarely this saturated (top 1% saturation 0.92, us
 nothing written (strict). Fix the ERROR lines, or pass --no-strict to write anyway.
 ```
 
+### Say the number, not the ramp
+
+An agent told "dark granite, slightly polished, olive moss" should not have to guess which ramp stop
+gives a mean brightness of 65. `fit` sets a material's numbers and keeps its pattern:
+
+```python
+rock = stone() | fit(brightness=65, rough=0.45)   # mean sRGB brightness, mean roughness
+growth = moss() | fit(color="#6b7a3a")            # mean colour; also saturation= (top 1%)
+```
+
+```
+FIT fit stone: brightness 106 -> 65, roughness 0.83 -> 0.45
+FIT fit moss: mean colour #6b7a3a (asked #6b7a3a)
+```
+
+Each number lands exactly as the checks then measure it. `fit()` with no targets moves whatever is
+outside the kind's [measured band](docs/measured_ranges.md) just inside it, and every range warning
+names the call that fixes it: *stone usually has mean brightness 55..170; this is 224; `| fit()`
+moves it inside, or fit(brightness=158)*.
+
 ## Texture a model
 
 ```bash
@@ -252,7 +272,7 @@ last run did not use when full.
 - **Shape-aware placement** from the material's own height: `cavity` (crevices) and `peaks` (exposed
   edges).
 - **Materials**: `material(color, rough, metal, height, normal, kind)`, `layer(base, top, mask)`,
-  `wet(m, amount)`.
+  `wet(m, amount)`, `fit(m, brightness, rough, color, saturation)`.
 - **Recipes** with sizes in metres: `stone`, `moss(clump=0.03)`, `bark(plate=0.08, along=4)`,
   `plaster(matte=0.92)`, `iron`, `black_iron`, `rust`, `leaves`, `wood(ring=0.04)`,
   `brick(course=0.075, length=0.225)`. Define your own with `def name(param=default) = expr`.

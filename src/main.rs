@@ -4,6 +4,7 @@ mod apply;
 mod bvh;
 mod engine;
 mod eval;
+mod fit;
 #[cfg(test)]
 mod fuzz;
 mod gltf;

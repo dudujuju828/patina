@@ -23,6 +23,8 @@ pub struct Evaluated {
     pub mat: Arc<Material>,
     pub name: String,
     pub layers: Vec<LayerLog>,
+    /// What each fit() call changed.
+    pub fits: Vec<String>,
     pub profile: Vec<(String, usize, f64)>,
     pub parse_ms: f64,
     pub eval_ms: f64,
@@ -60,6 +62,7 @@ fn evaluate_in(ctx: &mut Ctx, src: &str, size: usize) -> Result<Evaluated, Strin
     let t1 = Instant::now();
     ctx.run(prelude, false)?;
     ctx.layers.clear();
+    ctx.fits.clear();
     ctx.run(&prog, true)?;
     let name = if ctx.globals.contains_key("out") { "out".to_string() } else { ctx.last.clone().ok_or("the script assigns nothing; end with `out = some_material`")? };
     let mut notes = Vec::new();
@@ -110,6 +113,7 @@ fn evaluate_in(ctx: &mut Ctx, src: &str, size: usize) -> Result<Evaluated, Strin
         mat,
         name,
         layers: std::mem::take(&mut ctx.layers),
+        fits: std::mem::take(&mut ctx.fits),
         profile: std::mem::take(&mut ctx.profile),
         parse_ms,
         eval_ms: t1.elapsed().as_secs_f64() * 1000.0,
@@ -308,9 +312,10 @@ impl Outcome {
         };
         let files = self.files.iter().map(|f| format!("\"{}\"", esc(&f.display().to_string().replace('\\', "/")))).collect::<Vec<_>>().join(",");
         let notes = ev.notes.iter().map(|n| format!("\"{}\"", esc(n))).collect::<Vec<_>>().join(",");
+        let fits = ev.fits.iter().map(|n| format!("\"{}\"", esc(n))).collect::<Vec<_>>().join(",");
         let err = self.error.as_ref().map(|e| format!("\"error\":\"{}\",", esc(e))).unwrap_or_default();
         let extra = format!(
-            "\"ok\":{},\"status\":\"{}\",{err}\"hash\":\"{}\",\"output\":\"{}\",\"size\":{},\"tile\":{},\"ms\":{{\"parse\":{:.2},\"eval\":{:.2},\"check\":{:.2},\"write\":{:.2}}},\"files\":[{files}],\"notes\":[{notes}],",
+            "\"ok\":{},\"status\":\"{}\",{err}\"hash\":\"{}\",\"output\":\"{}\",\"size\":{},\"tile\":{},\"ms\":{{\"parse\":{:.2},\"eval\":{:.2},\"check\":{:.2},\"write\":{:.2}}},\"files\":[{files}],\"notes\":[{notes}],\"fits\":[{fits}],",
             self.status == "OK",
             self.status,
             self.hash,
@@ -335,6 +340,9 @@ impl Outcome {
         );
         for n in &ev.notes {
             s += &format!("NOTE {n}\n");
+        }
+        for f in &ev.fits {
+            s += &format!("FIT {f}\n");
         }
         if profile {
             let mut p = ev.profile.clone();

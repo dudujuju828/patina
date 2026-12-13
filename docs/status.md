@@ -2,6 +2,24 @@
 
 Progress against [ideal.md](ideal.md). Newest first.
 
+## 0.9.0 — fitting: say the number, not the ramp (13 December 2026)
+
+- [x] **`fit(m, brightness, rough, color, saturation)`** sets a material's mean brightness, mean
+      roughness, mean colour or top-1% saturation, keeping its pattern. Each is one monotone adjustment
+      (colour scaled in linear light, roughness offset, pixels moved toward or away from their grey)
+      solved by bisection on the very pixels the checks read, so the check that follows agrees: the
+      tests hold every target to within half a brightness step, 0.005 roughness and 0.01 saturation.
+      About 15–25 ms on a 1024 px material, and cached like any other step.
+- [x] **`fit()` with no targets** moves whatever is outside the material kind's measured band just
+      inside it, and leaves the rest alone.
+- [x] **Every range warning names its fix**: *…this is 224; `| fit()` moves it inside, or
+      fit(brightness=158)*. The `check` and `apply` reports (text and JSON) say what each fit moved.
+- [x] **Each part's finished surface in the `apply` report**: mean brightness, roughness and metal
+      with layers included, to check a brief's numbers against.
+- **Agent test** ([agent_test.md](agent_test.md)): a fresh agent given numbers in its brief used `fit`
+  from its first script without being told of it, and hit every number in 9 calls, none failing. Its one
+  complaint, that nothing measured the finished surface, is the line above.
+
 ## 0.8.0 — measured ranges, rounded edges (13 December 2026)
 
 - [x] **Kind ranges measured from 2,799 CC0 scans** (ambientCG and Poly Haven), measured the way
@@ -205,8 +223,9 @@ Ranked from the [December 2026 research survey](research/procedural_texturing_20
 
 1. ~~Measured kind ranges~~ (0.8.0, from ambientCG and Poly Haven). Still to do: height spread per
    kind, more moss and foliage scans, and the same set as the targets for 2 and 5.
-2. **Let Patina solve the numbers**: grow `cover()` into fitting verbs that search seeds, scales,
-   colours and levels to hit stated statistics or a reference, scored by several measures at once.
+2. **Let Patina solve the numbers**: `cover()` (0.5.0) and `fit()` (0.9.0) solve shares, brightness,
+   roughness, colour and saturation. Still to do: fit to a reference picture (its colour statistics
+   and feature size), and searching seeds and scales.
 3. ~~Edges and crevices on smooth meshes~~ (0.8.0, by rays) and baked occlusion (0.7.0).
 4. **Previews and statistics per step** over MCP. (The material checks in the `apply` report shipped
    in 0.8.0.)

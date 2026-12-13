@@ -99,6 +99,31 @@ comprehension takes one `for`; layer coverage counted only the visible part of a
 another one (40% asked, 15% reported); and the softness warning pushed it to force 4096 px materials
 for tiny brackets, making the apply eight times slower for nothing.
 
+## Numbers in the brief: `fit` (0.9.0)
+
+A fresh agent, given only the CLI and its help, was asked for "dark charcoal granite whose mean
+brightness is about 65 and whose roughness averages about 0.45, with olive-green moss of mean colour
+close to #6b7a3a on about 20% of the monument, on upward-facing surfaces and near the ground". The
+brief did not mention `fit`.
+
+| Patina calls | Failed | Used `fit` |
+|---|---|---|
+| 9 (help, spec, inspect, 4 applies, 2 checks) | 0 | from its first script, for all three numbers |
+
+Every fitted number landed exactly (`fit stone: brightness 105 -> 55, roughness 0.83 -> 0.41`;
+`fit moss: mean colour #6b7a3a (asked #6b7a3a)`), and `cover()` put the moss on 20.1%.
+
+What it found:
+
+- **No way to check the finished surface (fixed).** It read the brief's numbers as the whole surface,
+  moss included, and worked the mix out by hand (0.8 x 55 + 0.2 x 114 = 67). The `apply` report now
+  gives each part's finished brightness, roughness and metal, layers included: for its script,
+  *surface: brightness 67, roughness 0.45*, as it had estimated.
+- **`fit` sets one material, not the mix.** That is by design (the pattern under a layer is the
+  material's own); the spec now says so and points to the surface line.
+- Small: `--check` without `--out` names its preview after the model; `'*=file.pat'` needs quotes in
+  bash.
+
 ## Reproducing it
 
 The briefs above are the whole prompt each agent got, plus where its folder and model were and the

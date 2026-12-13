@@ -60,6 +60,10 @@ pub struct PartResult {
     pub pieces: usize,
     /// Each layer's kind and the share of the part it covers.
     pub layers: Vec<(String, f32)>,
+    /// What each fit() in the part's script changed.
+    pub fits: Vec<String>,
+    /// Mean brightness (sRGB 0..255), roughness and metal of the finished part, layers included.
+    pub surface: [f32; 3],
 }
 
 pub struct ApplyResult {
@@ -119,9 +123,16 @@ impl ApplyResult {
                 p.px_per_m,
                 p.material_px_per_m
             );
+            for f in &p.fits {
+                s += &format!("  - {f}\n");
+            }
             for (k, c) in &p.layers {
                 s += &format!("  - layer {k}: covers {:.1}% of {}\n", c * 100.0, p.name);
             }
+            s += &format!(
+                "  - surface: brightness {:.0}, roughness {:.2}, metal {:.2} (mean over the part, layers included)\n",
+                p.surface[0], p.surface[1], p.surface[2]
+            );
         }
         if !self.unmatched.is_empty() {
             s += &format!("- unchanged (no --map matched): {}\n", self.unmatched.join(", "));
@@ -159,6 +170,15 @@ impl ApplyResult {
                     ("px_per_m", Json::Num(p.px_per_m.round() as f64)),
                     ("material_px_per_m", Json::Num(p.material_px_per_m.round() as f64)),
                     ("pieces", Json::Num(p.pieces as f64)),
+                    ("fits", Json::Arr(p.fits.iter().map(|f| Json::Str(f.clone())).collect())),
+                    (
+                        "surface",
+                        Json::obj(vec![
+                            ("brightness", Json::Num((p.surface[0] as f64 * 10.0).round() / 10.0)),
+                            ("roughness", Json::Num((p.surface[1] as f64 * 1000.0).round() / 1000.0)),
+                            ("metal", Json::Num((p.surface[2] as f64 * 1000.0).round() / 1000.0)),
+                        ]),
+                    ),
                     (
                         "layers",
                         Json::Arr(
@@ -243,6 +263,7 @@ fn linear_parts(m: &Mat4) -> ([f32; 9], [f32; 9]) {
 /// A script ready to bake: its material tree with each tile material's normal map worked out once.
 struct Shader {
     label: String,
+    fits: Vec<String>,
     leaves: Vec<Leaf>,
     root: Node,
     /// Kind of the top material of each layer, by slot.
@@ -314,7 +335,7 @@ impl Shader {
         }
         let mut covers = Vec::new();
         tree.covers(&mut covers);
-        Shader { label: label.to_string(), leaves, root, slots, words, shelter, folds, covers, tile: ev.tile, pieces: ev.project == "pieces", flat: ev.mat.clone() }
+        Shader { label: label.to_string(), fits: ev.fits.clone(), leaves, root, slots, words, shelter, folds, covers, tile: ev.tile, pieces: ev.project == "pieces", flat: ev.mat.clone() }
     }
 }
 
@@ -764,6 +785,8 @@ struct Baked {
     fresh: Vec<(u64, Arc<Vec<f32>>)>,
     /// Whether the ORM's red channel holds baked ambient occlusion.
     occlusion: bool,
+    /// Mean brightness (sRGB 0..255), roughness and metal over the part's texels, layers included.
+    surface: [f32; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -1322,6 +1345,22 @@ fn bake(
     let shade_ms = t_s.elapsed().as_secs_f64() * 1000.0;
     let covered = cov.iter().filter(|&&c| c != 0).count();
     let coverage: Vec<f32> = sums.iter().map(|&x| (x / covered.max(1) as f64) as f32).collect();
+    // What the finished part averages, layers included: what a brief's numbers are about.
+    let surface = {
+        let s = par::reduce(
+            r * r,
+            65536,
+            |a, b| {
+                (a..b).filter(|&o| cov[o] != 0).fold([0.0f64; 3], |acc, o| {
+                    let c = [albedo[o * 3], albedo[o * 3 + 1], albedo[o * 3 + 2]];
+                    [acc[0] + crate::report::lum(c) as f64, acc[1] + orm[o * 3 + 1] as f64, acc[2] + orm[o * 3 + 2] as f64]
+                })
+            },
+            |p, q| [p[0] + q[0], p[1] + q[1], p[2] + q[2]],
+            [0.0; 3],
+        );
+        s.map(|x| (x / covered.max(1) as f64) as f32)
+    };
     let t_d = Instant::now();
     // Dilate: spread edge texels outward (8 texels) so filtering and mipmaps never pull in empty
     // texture. Only the growing border is touched, not the whole image.
@@ -1402,6 +1441,7 @@ fn bake(
         labels: sh.slots.clone(),
     });
     Ok(Baked {
+        surface,
         occlusion: ao_map.is_some(),
         fresh,
         albedo,
@@ -1869,6 +1909,8 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
             material_px_per_m: ev.flat.rough.len().isqrt() as f32 / ev.tile,
             pieces: b.pieces,
             layers: ev.slots.iter().cloned().zip(b.coverage.iter().cloned()).collect(),
+            fits: ev.fits.clone(),
+            surface: b.surface,
         });
     }
     if let Some(asset) = g.json.get_mut("asset") {
@@ -1978,6 +2020,25 @@ mod tests {
         let out2 = dir.join("cube_out2.glb");
         apply(&ApplyJob { out: out2.clone(), ..job }, &mut Cache::default()).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&out2).unwrap());
+        // The finished surface is what the script asked for: a fitted stone keeps its fitted numbers.
+        let fitted = PartMap { part: "Box".into(), src: "out = stone() | fit(brightness=90, rough=0.6)".into(), label: "fitted".into() };
+        let fit_job = ApplyJob {
+            model: src.clone(),
+            out: dir.join("cube_fit.glb"),
+            maps: vec![fitted],
+            size: 128,
+            material_size: 128,
+            strict: true,
+            compress: true,
+            preview: false,
+            picture: false,
+            write: false,
+            ao: 0.0,
+        };
+        let r = apply(&fit_job, &mut Cache::default()).unwrap();
+        let s = r.parts[0].surface;
+        assert!((s[0] - 90.0).abs() < 4.0 && (s[1] - 0.6).abs() < 0.02 && s[2] < 0.01, "surface {s:?}");
+        assert_eq!(r.parts[0].fits.len(), 1);
         // A wrong part name lists the real ones.
         let bad = ApplyJob {
             model: src,

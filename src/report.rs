@@ -89,6 +89,11 @@ pub fn kinds_text() -> String {
     out
 }
 
+/// A kind's bands: (roughness lo..hi, mean brightness lo..hi in sRGB 0..255, metal, saturation cap).
+pub fn kind_band(kind: &str) -> Option<((f32, f32), (f32, f32), bool, f32)> {
+    KINDS.iter().find(|k| k.0 == kind).map(|k| (k.1, k.2, k.3, k.4))
+}
+
 pub fn known_kinds() -> Vec<&'static str> {
     KINDS.iter().map(|k| k.0).collect()
 }
@@ -98,21 +103,21 @@ pub fn known_kinds() -> Vec<&'static str> {
 /// Distribution statistics read a fixed grid of at most 256 x 256 pixels (every `step`-th pixel each
 /// way): percentiles and means of a texture barely change, and the check stays fast at any size.
 /// (The seam check still reads every border pixel.)
-struct Grid {
+pub(crate) struct Grid {
     n: usize,
     step: usize,
     m: usize,
 }
 
 impl Grid {
-    fn new(n: usize) -> Grid {
+    pub(crate) fn new(n: usize) -> Grid {
         let step = (n / 256).max(1);
         Grid { n, step, m: n.div_ceil(step) }
     }
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.m * self.m
     }
-    fn idx(&self, s: usize) -> usize {
+    pub(crate) fn idx(&self, s: usize) -> usize {
         ((s / self.m) * self.step).min(self.n - 1) * self.n + ((s % self.m) * self.step).min(self.n - 1)
     }
 }
@@ -187,7 +192,7 @@ fn stats(v: &[f32]) -> Stats {
     stats_masked(v, None).0
 }
 
-fn lum(c: [f32; 3]) -> f32 {
+pub(crate) fn lum(c: [f32; 3]) -> f32 {
     (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) * 255.0
 }
 
@@ -369,13 +374,13 @@ pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
             let sp = stats_masked(&sats_all, keep).0.p99;
             let scope = if share < 0.999 { format!(" (checked on the {:.0}% not covered by layers)", share * 100.0) } else { String::new() };
             if r < rlo || r > rhi {
-                diags.push(Diag { sev: Severity::Warn, code: "kind_rough", msg: format!("{} usually has roughness {rlo:.2}..{rhi:.2}; this averages {r:.2}{scope}", m.kind) });
+                diags.push(Diag { sev: Severity::Warn, code: "kind_rough", msg: format!("{} usually has roughness {rlo:.2}..{rhi:.2}; this averages {r:.2}{scope}; `| fit()` moves it inside, or fit(rough={:.2})", m.kind, r.clamp(rlo + (rhi - rlo) * 0.1, rhi - (rhi - rlo) * 0.1)) });
             }
             if l < llo || l > lhi {
                 diags.push(Diag {
                     sev: Severity::Warn,
                     code: "kind_albedo",
-                    msg: format!("{} usually has mean brightness {llo:.0}..{lhi:.0} (sRGB); this is {l:.0}{scope}", m.kind),
+                    msg: format!("{} usually has mean brightness {llo:.0}..{lhi:.0} (sRGB); this is {l:.0}{scope}; `| fit()` moves it inside, or fit(brightness={:.0})", m.kind, l.clamp(llo + (lhi - llo) * 0.1, lhi - (lhi - llo) * 0.1)),
                 });
             }
             if metal && mm < 0.8 {
@@ -388,7 +393,7 @@ pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
                 diags.push(Diag {
                     sev: Severity::Warn,
                     code: "kind_saturation",
-                    msg: format!("{} is rarely this saturated (top 1% saturation {sp:.2}, usual max {smax:.2}){scope}", m.kind),
+                    msg: format!("{} is rarely this saturated (top 1% saturation {sp:.2}, usual max {smax:.2}){scope}; `| fit()` tones it down, or fit(saturation={:.2})", m.kind, (smax - 0.05).max(0.0)),
                 });
             }
         }

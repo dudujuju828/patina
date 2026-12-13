@@ -42,6 +42,13 @@ struct Def {
 }
 
 /// One `layer()` call that reached the output, for the coverage report.
+/// What a cached step logged, replayed when the step is reused.
+#[derive(Clone)]
+pub enum Log {
+    Layer(String, f32),
+    Fit(String),
+}
+
 pub struct LayerLog {
     pub kind: String,
     pub coverage: f32,
@@ -52,8 +59,8 @@ pub struct LayerLog {
 /// steps that line feeds.
 #[derive(Default)]
 pub struct Cache {
-    /// key -> (value, layer log it produced, last run that used it)
-    map: HashMap<u64, (Value, Option<(String, f32)>, u64)>,
+    /// key -> (value, log line it produced, last run that used it)
+    map: HashMap<u64, (Value, Option<Log>, u64)>,
     cells: HashMap<u64, (Arc<noise::CellGrid>, u64)>,
     /// Per-texel maps worked out from a model (sheltered), keyed by the model's bytes, the part, the
     /// bake size and the word's parameter: an unchanged model never casts its rays twice.
@@ -140,6 +147,8 @@ pub struct Ctx {
     pub cache: Cache,
     defs: HashMap<String, Arc<Def>>,
     pub layers: Vec<LayerLog>,
+    /// What each fit() call changed, in order.
+    pub fits: Vec<String>,
     pub last: Option<String>,
     depth: usize,
     /// Time spent in each built-in call: (name, line, milliseconds).
@@ -155,6 +164,7 @@ pub const BUILTINS: &[(&str, &[&str])] = &[
     ("voronoi", &["scale", "seed", "jitter", "sx", "sy"]),
     ("cracks", &["scale", "width", "seed", "jitter", "sx", "sy"]),
     ("stripes", &["freq", "dir"]),
+    ("fit", &["m", "brightness", "rough", "color", "saturation"]),
     ("bricks", &["rows", "per_row", "mortar", "seed"]),
     ("brick_tone", &["rows", "per_row", "seed"]),
     ("gradient", &["dir"]),
@@ -218,7 +228,7 @@ impl Ctx {
     pub fn with_cache(n: usize, tile: f32, cache: Cache) -> Self {
         let mut globals = HashMap::new();
         globals.insert("tile".to_string(), (Value::Num(tile), key_num(tile)));
-        Ctx { n, globals, cache, defs: HashMap::new(), layers: Vec::new(), last: None, depth: 0, profile: Vec::new() }
+        Ctx { n, globals, cache, defs: HashMap::new(), layers: Vec::new(), fits: Vec::new(), last: None, depth: 0, profile: Vec::new() }
     }
 
     pub fn get(&self, name: &str) -> Option<&Value> {
@@ -288,8 +298,10 @@ impl Ctx {
                 if let Some((v, log, used)) = self.cache.map.get_mut(&key) {
                     *used = run;
                     let v = v.clone();
-                    if let Some((kind, coverage)) = log {
-                        self.layers.push(LayerLog { kind: kind.clone(), coverage: *coverage });
+                    match log {
+                        Some(Log::Layer(kind, coverage)) => self.layers.push(LayerLog { kind: kind.clone(), coverage: *coverage }),
+                        Some(Log::Fit(s)) => self.fits.push(s.clone()),
+                        None => {}
                     }
                     self.cache.hits += 1;
                     self.profile.push((format!("{name} (cached)"), *line, 0.0));
@@ -297,12 +309,16 @@ impl Ctx {
                 }
                 let t = std::time::Instant::now();
                 let layers_before = self.layers.len();
+                let fits_before = self.fits.len();
                 let pos: Vec<Value> = pos.into_iter().map(|x| x.0).collect();
                 let kw: Kw = kw.into_iter().map(|(k, v)| (k, v.0)).collect();
                 let r = self.builtin(name, pos, kw);
                 self.profile.push((name.clone(), *line, t.elapsed().as_secs_f64() * 1000.0));
                 let v = r.map_err(|m| if m.starts_with("line ") { m } else { format!("line {line}: {name}(): {m}") })?;
-                let log = self.layers.get(layers_before).map(|l| (l.kind.clone(), l.coverage));
+                let log = match self.layers.get(layers_before) {
+                    Some(l) => Some(Log::Layer(l.kind.clone(), l.coverage)),
+                    None => self.fits.get(fits_before).map(|f| Log::Fit(f.clone())),
+                };
                 self.cache.misses += 1;
                 self.cache.bytes += value_bytes(&v);
                 self.cache.map.insert(key, (v.clone(), log, self.cache.run));
@@ -800,6 +816,22 @@ impl Ctx {
                 });
                 let rough = par::map(n * n, |k| m.rough[k] * (1.0 - 0.6 * w[k].clamp(0.0, 1.0)));
                 Value::Mat(Arc::new(Material { color: Arc::new(color), rough: Arc::new(rough), ..(*m).clone() }))
+            }
+            "fit" => {
+                let m = match need(0)? {
+                    Value::SMat(_) => return Err("fit() works on a material before layers placed by surface words: fit the recipe first, e.g. stone() | fit(brightness=120) | layer(moss(), up())".into()),
+                    v => mat(v, "m")?,
+                };
+                let opt = |i: usize| -> Result<Option<f32>, String> { if a[i].is_some() { num(i, 0.0).map(Some) } else { Ok(None) } };
+                let color = match &a[3] {
+                    None => None,
+                    Some(Value::Str(s)) => Some(parse_hex(s).ok_or_else(|| format!("\"{s}\" is not a colour (use \"#rrggbb\")"))?),
+                    Some(other) => return Err(format!("'color' must be a \"#hex\" string, got a {}", other.type_name())),
+                };
+                let t = crate::fit::Targets { brightness: opt(1)?, rough: opt(2)?, color, saturation: opt(4)? };
+                let (fitted, said) = crate::fit::fit(&m, n, t)?;
+                self.fits.push(said);
+                Value::Mat(Arc::new(fitted))
             }
             "color_of" => Value::Color(mat(need(0)?, "m")?.color.clone()),
             "rough_of" => Value::Field(mat(need(0)?, "m")?.rough.clone()),

@@ -19,6 +19,12 @@ Material: material(color="#808080", rough=0.5, metal=0, height=0.5, normal=1, ki
   layer(base, top, mask): top shows where mask is 1, base where 0.   wet(m, amount=0.5): darkens colour by up to
   35% and cuts roughness by up to 60% (amount: number, field or surface mask).   mix(m1, m2, t)
   color_of(m) rough_of(m) metal_of(m) height_of(m) take one channel out as a field.
+  fit(m, brightness, rough, color, saturation) sets the material's numbers instead of you guessing ramp stops:
+    brightness = mean sRGB 0..255, rough = mean, color = "#hex" mean colour, saturation = top-1%; each lands
+    exactly as the checks measure it, pattern kept. fit(m) with no targets moves whatever is outside the kind's
+    band just inside. Use it on the recipe, before layers placed by surface words: stone() | fit(brightness=90).
+    It sets that material, not the mix: `apply` reports each part's finished surface (brightness, roughness,
+    metal, layers included) to check a brief against.
 {kinds}
   Metal is 0 or 1: bare metal is bright (metal kind); dark "black iron" is oxide scale, a non-metal (black_iron).
 Recipes (prelude): stone(scale=5,seed,dark,light,matte=0.88) moss(clump=0.03,seed,deep,lush,dry)
