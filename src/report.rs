@@ -57,14 +57,39 @@ pub fn known_kinds() -> Vec<&'static str> {
 
 /// Mean and 1st/99th percentiles from a 4096-bin histogram (exact to 1/4096 of the value range), in
 /// linear time instead of a sort. With `keep`, only pixels where keep[k] >= 0.5 count.
+/// Distribution statistics read a fixed grid of at most 256 x 256 pixels (every `step`-th pixel each
+/// way): percentiles and means of a texture barely change, and the check stays fast at any size.
+/// (The seam check still reads every border pixel.)
+struct Grid {
+    n: usize,
+    step: usize,
+    m: usize,
+}
+
+impl Grid {
+    fn new(n: usize) -> Grid {
+        let step = (n / 256).max(1);
+        Grid { n, step, m: n.div_ceil(step) }
+    }
+    fn len(&self) -> usize {
+        self.m * self.m
+    }
+    fn idx(&self, s: usize) -> usize {
+        ((s / self.m) * self.step).min(self.n - 1) * self.n + ((s % self.m) * self.step).min(self.n - 1)
+    }
+}
+
 fn stats_masked(v: &[f32], keep: Option<&[f32]>) -> (Stats, usize) {
+    let n = (v.len() as f64).sqrt() as usize;
+    let g = Grid::new(n);
     let on = |k: usize| keep.map_or(true, |m| m[k] >= 0.5);
     let (lo, hi, sum, cnt) = crate::par::reduce(
-        v.len(),
-        65536,
+        g.len(),
+        16384,
         |a, b| {
             let mut r = (f32::MAX, f32::MIN, 0.0f64, 0usize);
-            for k in a..b {
+            for s in a..b {
+                let k = g.idx(s);
                 if on(k) {
                     let x = v[k];
                     r = (r.0.min(x), r.1.max(x), r.2 + x as f64, r.3 + 1);
@@ -85,11 +110,12 @@ fn stats_masked(v: &[f32], keep: Option<&[f32]>) -> (Stats, usize) {
     const BINS: usize = 4096;
     let scale = (BINS - 1) as f32 / (hi - lo);
     let hist = crate::par::reduce(
-        v.len(),
-        65536,
+        g.len(),
+        16384,
         |a, b| {
             let mut h = vec![0u32; BINS];
-            for k in a..b {
+            for s in a..b {
+                let k = g.idx(s);
                 if on(k) {
                     h[((v[k] - lo) * scale) as usize] += 1;
                 }
@@ -193,26 +219,33 @@ pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
     });
     let sat_p99 = stats(&sats_all).p99;
     let rough = stats(&m.rough);
+    let g = Grid::new(n);
     let (msum, mpart) = crate::par::reduce(
-        nn,
-        65536,
-        |a, b| m.metal[a..b].iter().fold((0.0f64, 0usize), |(s, c), &x| (s + x as f64, c + usize::from(x > 0.1 && x < 0.9))),
+        g.len(),
+        16384,
+        |a, b| {
+            (a..b).fold((0.0f64, 0usize), |(s, c), i| {
+                let x = m.metal[g.idx(i)];
+                (s + x as f64, c + usize::from(x > 0.1 && x < 0.9))
+            })
+        },
         |p, q| (p.0 + q.0, p.1 + q.1),
         (0.0, 0),
     );
-    let metal_mean = (msum / nn as f64) as f32;
-    let metal_partial = mpart as f32 / nn as f32;
+    let metal_mean = (msum / g.len() as f64) as f32;
+    let metal_partial = mpart as f32 / g.len() as f32;
     let hs = stats(&m.height);
     let height_range = hs.p99 - hs.p01;
 
     // Non-metal albedo should sit roughly in sRGB 30..240: darker than charcoal or brighter than fresh
     // snow is not a real surface colour (lighting belongs to the renderer, not the texture).
     let (nonmetal, ok) = crate::par::reduce(
-        nn,
-        65536,
+        g.len(),
+        16384,
         |a, b| {
             let (mut nm, mut ok) = (0usize, 0usize);
-            for k in a..b {
+            for i in a..b {
+                let k = g.idx(i);
                 if m.metal[k] < 0.5 {
                     nm += 1;
                     ok += usize::from((30.0..=240.0).contains(&lums[k]));
@@ -259,7 +292,7 @@ pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
         // top are their own kinds).
         let keep = m.base_share.as_deref().map(|v| v.as_slice());
         let (rs, cnt) = stats_masked(&m.rough, keep);
-        let share = cnt as f32 / nn as f32;
+        let share = cnt as f32 / Grid::new(n).len() as f32;
         if share < 0.05 {
             diags.push(Diag { sev: Severity::Note, code: "kind_hidden", msg: format!("layers cover {:.0}% of the {}, so its range checks were skipped", (1.0 - share) * 100.0, m.kind) });
         } else {

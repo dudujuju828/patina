@@ -46,17 +46,28 @@ pub struct LayerLog {
 /// steps that line feeds.
 #[derive(Default)]
 pub struct Cache {
-    map: HashMap<u64, (Value, Option<(String, f32)>)>,
-    cells: HashMap<u64, Arc<noise::CellGrid>>,
+    /// key -> (value, layer log it produced, last run that used it)
+    map: HashMap<u64, (Value, Option<(String, f32)>, u64)>,
+    cells: HashMap<u64, (Arc<noise::CellGrid>, u64)>,
     bytes: usize,
+    run: u64,
     pub hits: usize,
     pub misses: usize,
 }
 
 #[allow(dead_code)] // used by the resident server
 impl Cache {
-    /// Drop everything if the cache holds more than `budget` bytes.
+    /// Start a new run. If the cache holds more than `budget` bytes, drop what the last run didn't use
+    /// (older versions of an edited script), and everything if that is still too much.
     pub fn trim(&mut self, budget: usize) {
+        self.run += 1;
+        if self.bytes <= budget {
+            return;
+        }
+        let keep = self.run - 1;
+        self.map.retain(|_, e| e.2 >= keep);
+        self.cells.retain(|_, e| e.1 >= keep);
+        self.bytes = self.map.values().map(|e| value_bytes(&e.0)).sum::<usize>() + self.cells.values().map(|c| c.0.f1.len() * 12).sum::<usize>();
         if self.bytes > budget {
             self.map.clear();
             self.cells.clear();
@@ -170,10 +181,6 @@ pub fn suggest<'a>(word: &str, candidates: impl Iterator<Item = &'a str>) -> Str
 type Kw = Vec<(String, Value)>;
 
 impl Ctx {
-    pub fn new(n: usize, tile: f32) -> Self {
-        Self::with_cache(n, tile, Cache::default())
-    }
-
     pub fn with_cache(n: usize, tile: f32, cache: Cache) -> Self {
         let mut globals = HashMap::new();
         globals.insert("tile".to_string(), (Value::Num(tile), key_num(tile)));
@@ -243,7 +250,9 @@ impl Ctx {
                 for (kname, (_, k)) in &kw {
                     key = mix(mix(key, hstr(kname)), *k);
                 }
-                if let Some((v, log)) = self.cache.map.get(&key) {
+                let run = self.cache.run;
+                if let Some((v, log, used)) = self.cache.map.get_mut(&key) {
+                    *used = run;
                     let v = v.clone();
                     if let Some((kind, coverage)) = log {
                         self.layers.push(LayerLog { kind: kind.clone(), coverage: *coverage });
@@ -262,7 +271,7 @@ impl Ctx {
                 let log = self.layers.get(layers_before).map(|l| (l.kind.clone(), l.coverage));
                 self.cache.misses += 1;
                 self.cache.bytes += value_bytes(&v);
-                self.cache.map.insert(key, (v.clone(), log));
+                self.cache.map.insert(key, (v.clone(), log, self.cache.run));
                 Ok((v, key))
             }
         }
@@ -273,7 +282,9 @@ impl Ctx {
         if let (Value::Num(_), Value::Num(_)) = (&a.0, &b.0) {
             return Ok((self.arith(op, a.0, b.0, line)?, key));
         }
-        if let Some((v, _)) = self.cache.map.get(&key) {
+        let run = self.cache.run;
+        if let Some((v, _, used)) = self.cache.map.get_mut(&key) {
+            *used = run;
             self.cache.hits += 1;
             return Ok((v.clone(), key));
         }
@@ -282,7 +293,7 @@ impl Ctx {
         self.profile.push((format!("'{op}'"), line, t.elapsed().as_secs_f64() * 1000.0));
         self.cache.misses += 1;
         self.cache.bytes += value_bytes(&v);
-        self.cache.map.insert(key, (v.clone(), None));
+        self.cache.map.insert(key, (v.clone(), None, self.cache.run));
         Ok((v, key))
     }
 
@@ -465,12 +476,16 @@ impl Ctx {
                 }
                 // cells(), voronoi() and cracks() with the same scale, seed and jitter share one grid.
                 let gkey = mix(mix(mix(5, n as u64), mix(fx as u64, fy as u64)), mix(jitter.to_bits() as u64, seed as u64));
-                let grid = match self.cache.cells.get(&gkey) {
-                    Some(g) => g.clone(),
+                let run = self.cache.run;
+                let grid = match self.cache.cells.get_mut(&gkey) {
+                    Some(g) => {
+                        g.1 = run;
+                        g.0.clone()
+                    }
                     None => {
                         let g = Arc::new(noise::cell_grid(n, fx, fy, jitter, seed));
                         self.cache.bytes += n * n * 12;
-                        self.cache.cells.insert(gkey, g.clone());
+                        self.cache.cells.insert(gkey, (g.clone(), run));
                         g
                     }
                 };
