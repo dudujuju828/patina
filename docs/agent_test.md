@@ -124,6 +124,31 @@ What it found:
 - Small: `--check` without `--out` names its preview after the model; `'*=file.pat'` needs quotes in
   bash.
 
+## Matching a photo: `fit(like=)` (0.10.0)
+
+A fresh agent got the monument, a photo of a rock face and the brief "texture the monument so its
+stone looks like the rock in rock_photo.jpg, which shows 2.4 m of rock face across; moss on the
+upward-facing surfaces, about 15%". The brief did not mention `fit`.
+
+| Patina calls | Failed | Used `fit(like=)` |
+|---|---|---|
+| 7 (help, spec, inspect model, inspect photo, prelude, 1 apply) | 0 | in its first script, with `width=2.4` |
+
+It found `patina inspect photo.jpg` and `fit(like=)` from the help and spec, and its first apply landed
+the photo's colours: *mean colour #614631 (asked #614631), spread 16 -> 22 (picture 22), median
+saturation 0.08 -> 0.49 (picture 0.49), features match*; the finished surface read brightness 75
+against the photo's 74, and the moss covered 15.0%.
+
+What it found:
+
+- **The pattern was wrong while every number matched (partly fixed).** `stone()` draws cobbles with
+  cracks between them; the photo is a solid rock face. There was no crack-free stone, so there is now
+  `rock(blotch, streaks)`: blotches, fine grain, dark streaks running down. The numbers cannot tell a
+  cobble from a cliff, so choosing the recipe stays the agent's job, from the pictures.
+- **No side-by-side with the photo** in the preview, which made the comparison hard. Not done yet.
+- With features this large, a 1 m texture visibly repeats across a 2.4 m photo; `tile = 2.4` in the
+  script makes one texture cover it. The spec now says so.
+
 ## Reproducing it
 
 The briefs above are the whole prompt each agent got, plus where its folder and model were and the

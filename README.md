@@ -75,6 +75,24 @@ FIT fit stone: brightness 106 -> 65, roughness 0.83 -> 0.45
 FIT fit moss: mean colour #6b7a3a (asked #6b7a3a)
 ```
 
+Given a photo of the surface instead, match it:
+
+```python
+wall = brick(course=0.15, length=0.45, joint=0.2) | fit(like="photo.jpg", width=2)
+```
+
+```
+FIT fit brick like photo.jpg: mean colour #a28f76 (asked #a28f76), spread 52 -> 104 (picture 104),
+    median saturation 0.58 -> 0.32 (picture 0.26), features match: picture about 5 cm, this about 6 cm
+```
+
+Each pixel takes the photo's colour at its own brightness rank, so dark brick stays brick-coloured and
+bright mortar takes the mortar's beige, while the pattern stays the recipe's. With `width` (metres the
+photo shows across), the report compares feature sizes and says how much to scale the recipe.
+Patina reads PNG and baseline JPEG itself; `patina inspect photo.jpg` prints what it reads.
+
+![Three Poly Haven scans (left) and Patina recipes fitted to them (right): brick, gravel, willow bark.](docs/images/fit_like.jpg)
+
 Each number lands exactly as the checks then measure it. `fit()` with no targets moves whatever is
 outside the kind's [measured band](docs/measured_ranges.md) just inside it, and every range warning
 names the call that fixes it: *stone usually has mean brightness 55..170; this is 224; `| fit()`
@@ -201,8 +219,9 @@ Point it at a copy of the binary outside `target/` if you also build Patina, so 
 not lock the file you are rebuilding.
 
 `patina serve` speaks the Model Context Protocol on stdin/stdout. Tools: `patina_spec`, `patina_check`
-(report plus the preview as an image, writes nothing), `patina_bake` and `patina_apply` (report plus
-the preview of the textured model as an image). The server keeps
+(report plus the preview as an image, writes nothing), `patina_inspect` (a model's parts, or what a
+reference picture shows), `patina_bake` and `patina_apply` (report plus the preview of the textured
+model as an image). The server keeps
 every computed step between calls, keyed by its exact inputs, so an edit recomputes only the steps that
 the edited line feeds. Measured on `mossy_stone.pat` at 512 px (20-thread desktop, round trip including
 JSON):
@@ -235,6 +254,7 @@ For a person editing by hand, `patina watch file.pat --out DIR` does the same on
 | `patina eval FILE [--out DIR] [--size PX] [--tile M] [--json] [--no-strict] [--no-preview] [--fast]` | Bake maps + preview, print the report |
 | `patina check FILE [--json]` | Report only, write nothing (the fast loop) |
 | `patina inspect MODEL.glb [--json]` | The model's parts (the names `--map` takes), sizes, heights and UVs |
+| `patina inspect PHOTO.jpg [--json]` | A reference picture's mean colour, brightness, spread, saturation and feature size: what `fit(like=)` matches |
 | `patina apply MODEL.glb --map PART=FILE [--map ...] [--out OUT.glb] [--size PX] [--material-size PX] [--no-preview] [--picture P.png] [--check]` | Texture a model's parts (surface words measured on it); writes `OUT_preview.png`, and with `--picture` one plain view for a catalogue; `--check` reports and previews only |
 | `patina serve` | MCP server for agents, with the step cache |
 | `patina watch FILE [--out DIR]` | Re-run on every save, reusing unchanged steps |
@@ -272,8 +292,9 @@ last run did not use when full.
 - **Shape-aware placement** from the material's own height: `cavity` (crevices) and `peaks` (exposed
   edges).
 - **Materials**: `material(color, rough, metal, height, normal, kind)`, `layer(base, top, mask)`,
-  `wet(m, amount)`, `fit(m, brightness, rough, color, saturation)`.
-- **Recipes** with sizes in metres: `stone`, `moss(clump=0.03)`, `bark(plate=0.08, along=4)`,
+  `wet(m, amount)`, `fit(m, brightness, rough, color, saturation, spread, like, width, region)`.
+- **Recipes** with sizes in metres: `stone` (cobbles), `rock(blotch=0.15, streaks=0.5)` (a solid rock
+  face, no joints), `moss(clump=0.03)`, `bark(plate=0.08, along=4)`,
   `plaster(matte=0.92)`, `iron`, `black_iron`, `rust`, `leaves`, `wood(ring=0.04)`,
   `brick(course=0.075, length=0.225)`. Define your own with `def name(param=default) = expr`.
 - **Kinds** turn on range checks: `stone moss bark plaster matte wood rust metal polished foliage scale brick

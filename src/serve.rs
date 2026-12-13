@@ -49,6 +49,12 @@ fn tools() -> Json {
             &["script"],
         ),
         tool(
+            "patina_inspect",
+            "Read a .glb model (its parts, triangles, UVs and sizes in metres: the part names for patina_apply) or a reference picture, .png or .jpg (its mean colour, brightness, spread, saturation and feature size: what fit(like=\"picture\") matches a material to). Returns JSON.",
+            vec![("path", st("Path of the .glb model or the .png / .jpg picture (absolute, or relative to the folder the server runs in)."))],
+            &["path"],
+        ),
+        tool(
             "patina_bake",
             "Evaluate a script and write albedo.png, roughness.png, metallic.png, height.png (16-bit), normal.png (OpenGL) and preview.png into out_dir. Refuses (writes nothing) if strict checks fail.",
             vec![
@@ -92,11 +98,25 @@ fn text_content(s: String) -> Json {
 }
 
 fn call(name: &str, args: &Json, cache: &mut Cache) -> Result<(Vec<Json>, bool), String> {
+    crate::fit::set_base(None);
     let s = |k: &str| args.get(k).and_then(|v| v.str()).map(String::from);
     let n = |k: &str| args.get(k).and_then(|v| v.num());
     let b = |k: &str| args.get(k).and_then(|v| v.bool());
     match name {
         "patina_spec" => Ok((vec![text_content(format!("{}\nRecipes (written in Patina):\n{}", engine::spec(), engine::PRELUDE))], false)),
+        "patina_inspect" => {
+            let path = s("path").ok_or("'path' is required")?;
+            let ext = std::path::Path::new(&path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let out = if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+                crate::fit::inspect_picture(&path, true)
+            } else {
+                crate::apply::inspect(std::path::Path::new(&path), true)
+            };
+            match out {
+                Ok(t) => Ok((vec![text_content(t.trim_end().to_string())], false)),
+                Err(e) => Ok((vec![text_content(format!("{{\"ok\":false,\"error\":\"{}\"}}", engine::esc(&e)))], true)),
+            }
+        }
         "patina_check" | "patina_bake" => {
             let bake = name == "patina_bake";
             let src = s("script").ok_or("'script' is required")?;
@@ -147,6 +167,9 @@ fn call(name: &str, args: &Json, cache: &mut Cache) -> Result<(Vec<Json>, bool),
                     for (part, v) in pairs {
                         let text = v.str().ok_or("each map value must be a string")?;
                         let (src, label) = if text.trim_end().ends_with(".pat") && std::path::Path::new(text.trim()).is_file() {
+                            if maps.is_empty() {
+                                crate::fit::set_base(Some(std::path::Path::new(text.trim())));
+                            }
                             (std::fs::read_to_string(text.trim()).map_err(|e| e.to_string())?, text.trim().to_string())
                         } else {
                             (text.to_string(), format!("{part} script"))
@@ -194,7 +217,7 @@ fn call(name: &str, args: &Json, cache: &mut Cache) -> Result<(Vec<Json>, bool),
                 Err(e) => Ok((vec![text_content(format!("{{\"ok\":false,\"error\":\"{}\"}}", engine::esc(&e)))], true)),
             }
         }
-        _ => Err(format!("unknown tool '{name}' (tools: patina_spec, patina_check, patina_bake, patina_apply)")),
+        _ => Err(format!("unknown tool '{name}' (tools: patina_spec, patina_check, patina_inspect, patina_bake, patina_apply)")),
     }
 }
 

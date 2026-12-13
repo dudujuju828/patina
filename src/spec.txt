@@ -19,15 +19,22 @@ Material: material(color="#808080", rough=0.5, metal=0, height=0.5, normal=1, ki
   layer(base, top, mask): top shows where mask is 1, base where 0.   wet(m, amount=0.5): darkens colour by up to
   35% and cuts roughness by up to 60% (amount: number, field or surface mask).   mix(m1, m2, t)
   color_of(m) rough_of(m) metal_of(m) height_of(m) take one channel out as a field.
-  fit(m, brightness, rough, color, saturation) sets the material's numbers instead of you guessing ramp stops:
-    brightness = mean sRGB 0..255, rough = mean, color = "#hex" mean colour, saturation = top-1%; each lands
-    exactly as the checks measure it, pattern kept. fit(m) with no targets moves whatever is outside the kind's
+  fit(m, brightness, rough, color, saturation, spread, like, width, region) sets the material's numbers instead
+    of you guessing ramp stops: brightness = mean sRGB 0..255, rough = mean, color = "#hex" mean colour,
+    saturation = top-1%, spread = brightness p90 - p10; each lands exactly as the checks measure it, pattern kept.
+    like="photo.jpg" (PNG or baseline JPEG, beside the script or in the folder patina runs in) gives it the
+    photo's colours by brightness rank: mean colour exact, spread and saturation follow; region="x0,y0,x1,y1"
+    (shares 0..1) reads part of it; width= metres it shows across, and the report compares feature sizes and
+    says how much to scale the recipe (large features repeat visibly: set tile = the photo's width). A photo
+    shows no roughness: set rough= too. `patina inspect photo.jpg`. fit(m) with no targets moves whatever is outside the kind's
     band just inside. Use it on the recipe, before layers placed by surface words: stone() | fit(brightness=90).
     It sets that material, not the mix: `apply` reports each part's finished surface (brightness, roughness,
     metal, layers included) to check a brief against.
 {kinds}
   Metal is 0 or 1: bare metal is bright (metal kind); dark "black iron" is oxide scale, a non-metal (black_iron).
-Recipes (prelude): stone(scale=5,seed,dark,light,matte=0.88) moss(clump=0.03,seed,deep,lush,dry)
+Recipes (prelude): stone(scale=5,seed,dark,light,matte=0.88) (cobbles: cells and cracks)
+  rock(blotch=0.15,seed,dark,light,streaks=0.5,matte=0.85) (solid rock face, no joints; dark streaks up the texture)
+  moss(clump=0.03,seed,deep,lush,dry)
   bark(plate=0.08,seed,dark,light,along=4) (plates `along` times longer up the texture = up the world: up a trunk)
   plaster(seed,dark,light,matte=0.92) iron(seed,dark,light,polish=0.35) black_iron(seed,dark,light) rust(seed,dark,mid,light)
   leaves(leaf=0.06,seed,deep,mid,light) wood(ring=0.04,seed,light,dark) (grain along x)

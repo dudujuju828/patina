@@ -10,6 +10,16 @@ def stone(scale=5, seed=1, dark="#55574f", light="#7d7f77", matte=0.88) = materi
   height = invert(cracks(scale, 0.08, seed=seed)) * 0.65 + noise(scale * 6, octaves=4, seed=seed + 3) * 0.35,
   kind = "stone")
 
+# Rock face: solid rock without joints. Broad blotches `blotch` metres across, fine grain, and dark
+# streaks running up the texture (= up the world), where water runs down a cliff.
+def rock(blotch=0.15, seed=5, dark="#4a4640", light="#8a857b", streaks=0.5, matte=0.85) = material(
+  color = (noise(tile / blotch, octaves=6, seed=seed) * 0.55 + noise(tile * 6 / blotch, octaves=3, seed=seed + 1) * 0.45)
+    * (1 - streaks * 0.6 * levels(noise(tile * 0.8 / blotch, octaves=4, seed=seed + 2, sy=0.15), 0.45, 0.9))
+    | ramp(dark, light),
+  rough = matte - noise(tile * 6 / blotch, octaves=2, seed=seed + 3) * 0.1,
+  height = ridged(tile / blotch, octaves=5, seed=seed + 4) * 0.6 + noise(tile * 6 / blotch, octaves=3, seed=seed + 1) * 0.4,
+  kind = "stone")
+
 # Moss: clumps `clump` metres across, with fine fuzz inside each clump. Very rough, never shiny.
 def moss(clump=0.03, seed=7, deep="#26361a", lush="#41592a", dry="#727b3f") = material(
   color = noise(tile / clump, octaves=3, seed=seed) * 0.65 + noise(tile * 3 / clump, octaves=2, seed=seed + 1) * 0.35

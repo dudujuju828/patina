@@ -164,7 +164,7 @@ pub const BUILTINS: &[(&str, &[&str])] = &[
     ("voronoi", &["scale", "seed", "jitter", "sx", "sy"]),
     ("cracks", &["scale", "width", "seed", "jitter", "sx", "sy"]),
     ("stripes", &["freq", "dir"]),
-    ("fit", &["m", "brightness", "rough", "color", "saturation"]),
+    ("fit", &["m", "brightness", "rough", "color", "saturation", "spread", "like", "width", "region"]),
     ("bricks", &["rows", "per_row", "mortar", "seed"]),
     ("brick_tone", &["rows", "per_row", "seed"]),
     ("gradient", &["dir"]),
@@ -290,6 +290,16 @@ impl Ctx {
                 let mut key = mix(mix(3, hstr(name)), self.n as u64);
                 for (_, k) in &pos {
                     key = mix(key, *k);
+                }
+                // A step that reads a picture is a new step when the picture changes (or the tile does).
+                if name == "fit" {
+                    let like = kw.iter().find(|(k, _)| k == "like").map(|(_, v)| &v.0).or(pos.get(6).map(|v| &v.0));
+                    if let Some(Value::Str(p)) = like {
+                        let path = crate::fit::picture_path(p);
+                        let (len, t) = crate::fit::stamp(&path);
+                        key = mix(mix(mix(key, hstr(&path.to_string_lossy())), len), t as u64 ^ (t >> 64) as u64);
+                        key = mix(key, self.globals.get("tile").map_or(0, |v| v.1));
+                    }
                 }
                 for (kname, (_, k)) in &kw {
                     key = mix(mix(key, hstr(kname)), *k);
@@ -828,8 +838,51 @@ impl Ctx {
                     Some(Value::Str(s)) => Some(parse_hex(s).ok_or_else(|| format!("\"{s}\" is not a colour (use \"#rrggbb\")"))?),
                     Some(other) => return Err(format!("'color' must be a \"#hex\" string, got a {}", other.type_name())),
                 };
-                let t = crate::fit::Targets { brightness: opt(1)?, rough: opt(2)?, color, saturation: opt(4)? };
-                let (fitted, said) = crate::fit::fit(&m, n, t)?;
+                let mut t = crate::fit::Targets { brightness: opt(1)?, rough: opt(2)?, color, saturation: opt(4)?, spread: opt(5)?, ..Default::default() };
+                let like = match &a[6] {
+                    None => {
+                        if a[7].is_some() || a[8].is_some() {
+                            return Err("width= and region= describe a reference picture: give it with like=\"picture.png\"".into());
+                        }
+                        None
+                    }
+                    Some(Value::Str(path)) => {
+                        let region = match &a[8] {
+                            None => None,
+                            Some(Value::Str(r)) => {
+                                let v: Vec<f32> = r.split([',', ' ']).filter(|x| !x.is_empty()).map(|x| x.trim().parse::<f32>()).collect::<Result<_, _>>().map_err(|_| format!("region=\"{r}\": write it as \"x0,y0,x1,y1\", shares 0..1 of the picture"))?;
+                                Some(<[f32; 4]>::try_from(v).map_err(|_| format!("region=\"{r}\" needs four numbers: x0,y0,x1,y1 as shares 0..1 of the picture"))?)
+                            }
+                            Some(other) => return Err(format!("'region' must be a string \"x0,y0,x1,y1\", got a {}", other.type_name())),
+                        };
+                        let width = opt(7)?;
+                        if width.is_some_and(|w| w <= 0.0) {
+                            return Err("width= is the metres the picture shows across, so it must be above 0".into());
+                        }
+                        let tp = std::time::Instant::now();
+                        let pic = crate::fit::picture(path, region)?;
+                        if std::env::var("PATINA_TIMING").is_ok() {
+                            eprintln!("  fit: picture in {:.1}ms", tp.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        // The picture's numbers, unless a target was given outright.
+                        if t.color.is_none() {
+                            t.color = Some(match t.brightness.take() {
+                                Some(b) => crate::fit::with_brightness(pic.mean, b),
+                                None => pic.mean,
+                            });
+                        }
+                        // Its colours by brightness rank; spread and saturation follow from them.
+                        t.palette = Some(pic.palette.clone());
+                        let name = std::path::Path::new(path).file_name().map_or_else(|| path.clone(), |f| f.to_string_lossy().to_string());
+                        let tile = match self.get("tile") {
+                            Some(Value::Num(x)) => *x,
+                            _ => 1.0,
+                        };
+                        Some(crate::fit::Like { pic, name, width, tile })
+                    }
+                    Some(other) => return Err(format!("'like' must be a picture's path as a string, got a {}", other.type_name())),
+                };
+                let (fitted, said) = crate::fit::fit(&m, n, t, like.as_ref())?;
                 self.fits.push(said);
                 Value::Mat(Arc::new(fitted))
             }

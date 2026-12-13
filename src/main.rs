@@ -8,6 +8,7 @@ mod fit;
 #[cfg(test)]
 mod fuzz;
 mod gltf;
+mod image;
 mod json;
 mod lexer;
 mod material;
@@ -147,7 +148,10 @@ fn read_source(file: &Option<String>) -> Result<String, String> {
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
             Ok(s)
         }
-        Some(p) => std::fs::read_to_string(p).map_err(|e| format!("can't read {p}: {e}")),
+        Some(p) => {
+            fit::set_base(Some(std::path::Path::new(p)));
+            std::fs::read_to_string(p).map_err(|e| format!("can't read {p}: {e}"))
+        }
     }
 }
 
@@ -157,6 +161,7 @@ fn watch(o: &Opts) -> Result<ExitCode, String> {
     let mut cache = eval::Cache::default();
     let mut last = None;
     println!("watching {path} (Ctrl+C to stop)");
+    fit::set_base(Some(std::path::Path::new(&path)));
     loop {
         let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if stamp.is_some() && stamp != last {
@@ -212,8 +217,42 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::from(out.exit_code()))
         }
         "watch" => watch(&o),
+        // For testing the picture reader against other decoders: size, then an 8 x 8 grid of mean
+        // colours (0..255), one file per line. Not in the usage on purpose.
+        "_imgstat" => {
+            for f in std::env::args().skip(2) {
+                match image::read(std::path::Path::new(&f)) {
+                    Ok(im) => {
+                        let mut s = format!("{f}\t{} {}", im.w, im.h);
+                        for gy in 0..8 {
+                            for gx in 0..8 {
+                                let (x0, x1, y0, y1) = (gx * im.w / 8, (gx + 1) * im.w / 8, gy * im.h / 8, (gy + 1) * im.h / 8);
+                                let mut acc = [0.0f64; 3];
+                                let mut n = 0.0;
+                                for y in y0..y1.max(y0 + 1).min(im.h) {
+                                    for x in x0..x1.max(x0 + 1).min(im.w) {
+                                        let c = im.rgb[y * im.w + x];
+                                        acc = [acc[0] + c[0] as f64, acc[1] + c[1] as f64, acc[2] + c[2] as f64];
+                                        n += 1.0;
+                                    }
+                                }
+                                s += &format!(" {:.2} {:.2} {:.2}", acc[0] / n * 255.0, acc[1] / n * 255.0, acc[2] / n * 255.0);
+                            }
+                        }
+                        println!("{s}");
+                    }
+                    Err(e) => println!("{f}\tERR {e}"),
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         "inspect" => {
-            let model = PathBuf::from(o.file.clone().ok_or("inspect needs a .glb model")?);
+            let model = PathBuf::from(o.file.clone().ok_or("inspect needs a .glb model or a picture")?);
+            let ext = model.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+                println!("{}", fit::inspect_picture(&model.to_string_lossy(), o.json)?);
+                return Ok(ExitCode::SUCCESS);
+            }
             println!("{}", apply::inspect(&model, o.json)?.trim_end());
             Ok(ExitCode::SUCCESS)
         }
@@ -223,6 +262,10 @@ fn run() -> Result<ExitCode, String> {
             for m in &o.maps {
                 let (part, file) = m.split_once('=').ok_or_else(|| format!("--map {m}: write it as PART=script.pat"))?;
                 let src = std::fs::read_to_string(file).map_err(|e| format!("--map {m}: can't read {file}: {e}"))?;
+                if maps.is_empty() {
+                    // Pictures named in the scripts are looked for beside the first one.
+                    fit::set_base(Some(std::path::Path::new(file)));
+                }
                 let label = std::path::Path::new(file).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
                 maps.push(apply::PartMap { part: part.to_string(), src, label });
             }
@@ -346,6 +389,7 @@ mod tests {
                 continue;
             }
             let src = std::fs::read_to_string(&path).unwrap();
+            fit::set_base(Some(&path));
             let rep = check(&src);
             let name = path.file_stem().unwrap().to_string_lossy().to_string();
             assert_eq!(rep.has_errors(), name == "mistakes", "{name}: unexpected strict result\n{}", rep.text());

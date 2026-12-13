@@ -92,13 +92,16 @@ Fix and re-run until it is right. Shape problems are cheaper to fix now than aft
 
 1. `patina inspect model.glb`: the part names to map, each part's size and height, and whether it
    has UVs. Every part you want textured must say "has UVs".
-2. Write one `.pat` per material, starting from the prelude recipes (`stone`, `moss`, `bark`,
+2. Write one `.pat` per material, starting from the prelude recipes (`stone` for cobbles, `rock` for solid rock, `moss`, `bark`,
    `wood`, `plaster`, `iron`, `black_iron`, `rust`, `leaves`, `brick`). Set `kind` (recipes do) so the
    range checks apply. When the brief names a colour or tone ("dark granite", "pale oak", "olive
    moss"), keep the recipe and state the number with `fit`: `stone() | fit(brightness=70)`,
    `wood() | fit(color="#c8a77e")`, `moss() | fit(color="#556b2f")`; also `rough=` and
    `saturation=`. Each lands exactly, and the report says what moved. Put `fit` on the recipe, before
-   layers placed by surface words.
+   layers placed by surface words. Given a photo of the surface, match it instead:
+   `brick() | fit(like="photo.jpg", width=2)` takes the photo's colours (`width` = metres it shows
+   across; the report then says how much to scale the recipe so its features are the photo's size).
+   `patina inspect photo.jpg` shows what it reads. A photo shows no roughness, so set `rough=` too.
 3. Place weathering with surface words, not by hand: `up()`, `edge(w)`, `crevice(w)`,
    `near_ground(h)`, `sheltered(d)`, `piece(seed)`. Multiply by a `noise(...)` so it breaks into
    patches, and wrap the mask in `cover(mask, share)` to say how much of the part it covers:

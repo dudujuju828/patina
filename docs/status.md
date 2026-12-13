@@ -2,6 +2,50 @@
 
 Progress against [ideal.md](ideal.md). Newest first.
 
+## 0.10.0 — fitting to a photo (13 December 2026)
+
+- [x] **`fit(m, like="photo.jpg", width=2, region="x0,y0,x1,y1")`** gives a material a photo's colours
+      and keeps its pattern: each pixel takes the photo's colour at its own brightness rank (the
+      material's darkest pixels get the photo's darkest colours, and so on), then one small scale makes
+      the mean colour exact. Spread and saturation follow from the photo's colours, and the report
+      says how close they came. Matching global statistics instead (mean, contrast, top-1% saturation)
+      was tried first and rejected on real scans: a red brick recipe brought to a beige photo's mean
+      turned its mortar cyan, and a photo's top 1% of saturation (a few vivid grains and JPEG colour
+      noise) made gravel garish.
+- [x] **Feature size**: measured as the distance at which brightness stops going together
+      (correlation 0.5), after taking out shading broader than half the photo; tiles and lit photos of
+      the same pattern measure within 5% of each other. With `width` (metres the photo shows across)
+      the report compares it with the material's and says how much to scale the recipe. The scale is
+      the recipe's to change, so fit() reports it rather than resampling the pattern.
+- [x] **`spread=` target** (brightness p90 - p10). Several colour targets are solved in turns: the
+      mean first, then spread and saturation, each aimed past its target by what the next step will
+      undo, with contrast and saturation keeping the channel means when a mean colour is held. All the
+      search runs on the 256 x 256 check grid in linear light; the full image is computed once.
+- [x] **Picture reading, dependency-free**: PNG (every colour type and bit depth, interlaced,
+      palettes and transparency) and baseline JPEG (any chroma subsampling, restart markers, grey,
+      Adobe RGB). Checked against Pillow on all 869 Poly Haven and 400 ambientCG scans and on a set of
+      synthetic files: 8 x 8 cell means agree within 0.07 levels on average (worst cell 0.86 of 255).
+      Large pictures are read at about 1500 px (pixels averaged, inverse DCTs in parallel), which also
+      bounds the memory a damaged or hostile file can claim; a fuzz test feeds damaged files. Progressive
+      JPEGs are refused with a message saying to save as PNG or baseline JPEG.
+- [x] **`patina inspect photo.jpg`** (and `patina_inspect` over MCP, which now also lists a model's
+      parts) prints what fit(like=) reads off a picture.
+- [x] Relative picture paths are looked for beside the script, then in the folder patina runs in.
+      The step cache keys a picture fit on the file's path, length and modification time, so an edited
+      photo is read again.
+- **Speed**: reading a 1024 px JPEG about 40 ms, a 4000 x 3000 photo about 0.2 s (once per process;
+      the server keeps it); fitting to it 35–65 ms on a 1024 px material. Single-number fits are
+      unchanged at 12–25 ms.
+- [x] **`rock(blotch, streaks)`**: a solid rock face without joints (blotches, fine grain, dark streaks
+      running down), because `stone()` is cobbles and a cliff photo needs neither cells nor cracks.
+- **Agent test** ([agent_test.md](agent_test.md)): given a photo and no mention of `fit`, a fresh agent
+  found `patina inspect photo.jpg` and `fit(like=)` from the help and spec and matched the photo's
+  colours on its first apply (7 calls, none failing). Its complaint: every number matched while the
+  pattern (cobbles) did not, which `rock()` answers for rock; and no side-by-side with the photo.
+- **Limits**: colours by brightness rank cannot change structure. If the photo's bright share is
+      mortar and the recipe's is pale brick, pale bricks take the mortar's colour; widen the recipe's
+      joints. A photo shows no roughness or height, so set `rough=` yourself.
+
 ## 0.9.0 — fitting: say the number, not the ramp (13 December 2026)
 
 - [x] **`fit(m, brightness, rough, color, saturation)`** sets a material's mean brightness, mean
@@ -224,8 +268,9 @@ Ranked from the [December 2026 research survey](research/procedural_texturing_20
 1. ~~Measured kind ranges~~ (0.8.0, from ambientCG and Poly Haven). Still to do: height spread per
    kind, more moss and foliage scans, and the same set as the targets for 2 and 5.
 2. **Let Patina solve the numbers**: `cover()` (0.5.0) and `fit()` (0.9.0) solve shares, brightness,
-   roughness, colour and saturation. Still to do: fit to a reference picture (its colour statistics
-   and feature size), and searching seeds and scales.
+   roughness, colour and saturation; `fit(like=)` (0.10.0) a photo's colours, with feature sizes
+   compared. Still to do: the photo beside the material in the preview; searching seeds and scales
+   automatically to match the photo's features; progressive JPEG; roughness or height from a photo pair.
 3. ~~Edges and crevices on smooth meshes~~ (0.8.0, by rays) and baked occlusion (0.7.0).
 4. **Previews and statistics per step** over MCP. (The material checks in the `apply` report shipped
    in 0.8.0.)

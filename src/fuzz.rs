@@ -82,6 +82,19 @@ fn expr(r: &mut Rng, depth: usize) -> String {
     let (name, params) = r.pick(BUILTINS);
     let mut args = Vec::new();
     for p in params.iter() {
+        // A reference picture: the example one (found beside the examples), or none.
+        let picture = match *p {
+            "like" => Some("\"pictures/brick_wall_02.jpg\"".to_string()),
+            "region" => Some(format!("\"{}\"", r.pick(&["0,0,0.5,0.5", "0.2,0.1,0.9,0.8", "0,0,1", "0.5,0.5,0.4,0.9"]))),
+            "width" => Some(number(r)),
+            _ => None,
+        };
+        if let Some(v) = picture {
+            if r.below(3) == 0 {
+                args.push(format!("{p}={v}"));
+            }
+            continue;
+        }
         match r.below(4) {
             0 => {}
             1 => args.push(format!("{p}={}", expr(r, depth - 1))),
@@ -149,6 +162,7 @@ fn fuzz_no_script_panics_or_hangs() {
     bases.push(engine::PRELUDE.to_string());
     let mut r = Rng(0x9e37_79b9_7f4a_7c15);
     let mut cache = Cache::default();
+    crate::fit::set_base(Some(std::path::Path::new("examples/any.pat")));
     let (mut ok, mut err, mut slowest, mut slowest_src) = (0, 0, 0.0f64, String::new());
     for i in 0..n {
         let src = if i % 2 == 0 {
