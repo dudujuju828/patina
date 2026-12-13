@@ -2,6 +2,30 @@
 
 Progress against [ideal.md](ideal.md). Newest first.
 
+## 0.3.0 — materials that know the shape (13 December 2026)
+
+![A garden bench textured with examples/wood_bench.pat.](images/bench_shape_aware.jpg)
+
+- [x] **Surface words**: `up()`, `edge(width)`, `crevice(width)`, `near_ground(height)`, `piece(seed)`.
+      They build small expressions; `layer()` with one builds a tree of materials, which `apply`
+      evaluates once per texel on the real surface. Edges and inside corners come from the mesh's
+      feature edges (dihedral angle over 25 degrees, convex or concave), measured as distance in metres.
+- [x] **`project = "pieces"`**: separate pieces (triangles connected through shared corners) each get a
+      frame from their principal axes, long side along x, plus a random offset. Grain runs along every
+      board and up every leg; the first bench showed horizontal grain on the legs and one grain pattern
+      across the whole seat.
+- [x] **Per-part report** of each layer as "kind by words" with its real coverage, and the number of pieces.
+- [x] **`wood()`** recipe; `examples/wood_bench.pat`, `examples/mossy_monument.pat`.
+- [x] **Against Blender**: a Cycles bake of a simpler procedural material onto the same bench takes
+      3.76 s at 1024 px and 16.3 s at 2048 px; `patina apply` takes 169 ms and 691 ms (22–24x).
+- [x] **Reliability**: written files (PNG and GLB) are now byte-identical for any thread count, not just
+      their pixels (PNG pieces had a thread-dependent size); tests for each word, piece frames and
+      messages; the damaged-model fuzzer now runs a script with every word and per-piece frames.
+- [x] Parts without UVs matched only by `*` are skipped with a warning instead of stopping the run.
+- Cost: the per-texel tree walk makes a bake without words about 15% slower than 0.2 (same pixels).
+- Not yet: occlusion (`sheltered`), so moss can't find where separate solids touch (a rail under a seat);
+  curvature on smooth, finely divided meshes (only sharp feature edges count as edges).
+
 ## 0.2.0 — speed, a resident server and `patina apply` (13 December 2026)
 
 Goal set for this round: the fastest and most reliable texturing tool for an AI to drive, with texturing

@@ -214,7 +214,8 @@ pub fn encode(w: usize, h: usize, channels: usize, bits16: bool, samples: &[f32]
             row[1 + k] = row[1 + k].wrapping_sub(row[1 + k - bpp]);
         }
     });
-    let piece = (raw.len() / (crate::par::threads() * 2)).max(1 << 16);
+    // A fixed piece size, so the same image gives the same bytes on any machine and thread count.
+    let piece = 1 << 17;
     let pieces: Vec<&[u8]> = raw.chunks(piece).collect();
     // Each piece: (compressed bytes, adler32 of its raw bytes).
     let done: std::sync::Mutex<Vec<(usize, Vec<u8>, u32)>> = std::sync::Mutex::new(Vec::new());

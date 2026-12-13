@@ -61,3 +61,18 @@ def leaves(leaf=0.06, seed=31, deep="#1d3512", mid="#355a1f", light="#6a8a35") =
   rough = 0.62 + noise(tile / leaf, octaves=2, seed=seed + 2) * 0.15,
   height = invert(voronoi(tile / leaf, seed=seed)) * 0.75 + cells(tile / leaf, seed=seed) * 0.25,
   kind = "foliage")
+
+# Planed wood with the grain along x: growth rings `ring` metres apart, cut lengthwise so they show as
+# long wavering bands (some sweep into the arches of flat-sawn boards), thin dark latewood lines, fine
+# fibres and a slow colour drift. With `project = "pieces"`, `patina apply` lays it along every board.
+def wood(ring=0.04, seed=4, light="#c9a074", dark="#6a4528") = material(
+  color = (stripes(tile / ring, dir="y") | warp(noise(tile * 2, octaves=2, sx=0.3, seed=seed), 0.22) | warp(noise(tile * 6, octaves=3, sx=0.2, seed=seed + 1), 0.03) | pow(9)) * 0.45
+    + (stripes(tile / ring, dir="y") | warp(noise(tile * 2, octaves=2, sx=0.3, seed=seed), 0.22) | warp(noise(tile * 6, octaves=3, sx=0.2, seed=seed + 1), 0.03) | pow(2)) * 0.2
+    + noise(tile * 96, octaves=3, sx=0.03, seed=seed + 4) * 0.2 + noise(tile * 2, octaves=2, sx=0.2, seed=seed + 2) * 0.15
+    | ramp(light, dark),
+  rough = 0.55 + (stripes(tile / ring, dir="y") | warp(noise(tile * 2, octaves=2, sx=0.3, seed=seed), 0.22) | warp(noise(tile * 6, octaves=3, sx=0.2, seed=seed + 1), 0.03) | pow(9)) * 0.1
+    + noise(tile * 96, octaves=3, sx=0.03, seed=seed + 4) * 0.12,
+  height = 0.5 - (stripes(tile / ring, dir="y") | warp(noise(tile * 2, octaves=2, sx=0.3, seed=seed), 0.22) | warp(noise(tile * 6, octaves=3, sx=0.2, seed=seed + 1), 0.03) | pow(9)) * 0.08
+    + noise(tile * 96, octaves=3, sx=0.03, seed=seed + 4) * 0.12,
+  normal = 0.35,
+  kind = "wood")

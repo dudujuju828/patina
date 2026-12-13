@@ -8,6 +8,7 @@ use crate::material::{parse_hex, ColorField, Field, Material};
 use crate::noise;
 use crate::par;
 use crate::parser::{Arg, Expr, Param, Stmt};
+use crate::surface::{MapOp, Mask, MatNode, Word};
 
 #[derive(Clone)]
 pub enum Value {
@@ -16,6 +17,10 @@ pub enum Value {
     Field(Field),
     Color(ColorField),
     Mat(Arc<Material>),
+    /// A grey value that depends on the model's surface (built from up(), edge(), ...).
+    Mask(Arc<Mask>),
+    /// A material layered by surface masks.
+    SMat(Arc<MatNode>),
 }
 
 impl Value {
@@ -25,7 +30,8 @@ impl Value {
             Value::Str(_) => "string",
             Value::Field(_) => "field",
             Value::Color(_) => "colour",
-            Value::Mat(_) => "material",
+            Value::Mat(_) | Value::SMat(_) => "material",
+            Value::Mask(_) => "surface mask",
         }
     }
 }
@@ -154,6 +160,11 @@ pub const BUILTINS: &[(&str, &[&str])] = &[
     ("rough_of", &["m"]),
     ("metal_of", &["m"]),
     ("height_of", &["m"]),
+    ("up", &[]),
+    ("edge", &["width"]),
+    ("crevice", &["width"]),
+    ("near_ground", &["height"]),
+    ("piece", &["seed"]),
 ];
 
 /// Closest name by edit distance, for "did you mean" hints.
@@ -344,6 +355,23 @@ impl Ctx {
         out.map_err(|m| format!("{m}\n  in recipe {name}() called at line {line}"))
     }
 
+    /// A surface-layered material shown on the flat tile, with every surface word at its stand-in value.
+    pub fn flatten(&mut self, node: &MatNode) -> Result<Arc<Material>, String> {
+        let n = self.n;
+        let v = match node {
+            MatNode::Tile(m) => return Ok(m.clone()),
+            MatNode::Layer { base, top, mask } => {
+                let (b, t) = (self.flatten(base)?, self.flatten(top)?);
+                self.builtin("layer", vec![Value::Mat(b), Value::Mat(t), Value::Field(mask.on_tile(n))], vec![])?
+            }
+            MatNode::Wet { m, amount } => {
+                let m = self.flatten(m)?;
+                self.builtin("wet", vec![Value::Mat(m), Value::Field(amount.on_tile(n))], vec![])?
+            }
+        };
+        mat(&v, "material")
+    }
+
     // ---------- conversions ----------
 
     fn field(&self, v: &Value, what: &str) -> Result<Field, String> {
@@ -353,6 +381,9 @@ impl Ctx {
                 Ok(Arc::new(par::map(self.n * self.n, |_| x)))
             }
             Value::Field(f) => Ok(f.clone()),
+            Value::Mask(_) => Err(format!(
+                "'{what}' got a surface mask (up, edge, crevice, near_ground or piece), which exists only on a model; use it as a layer mask or wet amount, or apply this step to the pattern before combining it with the word"
+            )),
             other => Err(format!("'{what}' must be a number or a field, got a {}", other.type_name())),
         }
     }
@@ -369,7 +400,8 @@ impl Ctx {
                 Some(c) => Ok(Arc::new(par::map(self.n * self.n, |_| c))),
                 None => Err(format!("'{what}': \"{s}\" is not a colour (use \"#rrggbb\" or \"#rgb\")")),
             },
-            Value::Mat(_) => Err(format!("'{what}' must be a colour, got a material (use color_of(m))")),
+            Value::Mat(_) | Value::SMat(_) => Err(format!("'{what}' must be a colour, got a material (use color_of(m))")),
+            Value::Mask(_) => Err(format!("'{what}' must be a colour, got a surface mask; surface words (up, edge, ...) only go in layer masks and wet amounts")),
         }
     }
 
@@ -386,7 +418,11 @@ impl Ctx {
                 }
             }
         };
-        if matches!(a, Value::Mat(_)) || matches!(b, Value::Mat(_)) {
+        if matches!(a, Value::Mask(_)) || matches!(b, Value::Mask(_)) {
+            let (ma, mb) = (to_mask(&a, "left side").map_err(|m| format!("line {line}: {m}"))?, to_mask(&b, "right side").map_err(|m| format!("line {line}: {m}"))?);
+            return Ok(Value::Mask(Arc::new(Mask::Bin(op, ma, mb))));
+        }
+        if matches!(a, Value::Mat(_) | Value::SMat(_)) || matches!(b, Value::Mat(_) | Value::SMat(_)) {
             return Err(format!("line {line}: can't use '{op}' on materials; combine them with layer(base, top, mask) or mix(a, b, t)"));
         }
         if let (Value::Num(x), Value::Num(y)) = (&a, &b) {
@@ -522,37 +558,36 @@ impl Ctx {
                 let along_y = dir_y(&a[0], "y")?;
                 Value::Field(Arc::new(noise::par_fill(n, |u, v| if along_y { v } else { u })))
             }
-            "invert" => map1(&self.field(need(0)?, "f")?, &|x| 1.0 - x),
-            "remap" => {
-                let (lo, hi) = (num(1, 0.0)?, num(2, 1.0)?);
-                map1(&self.field(need(0)?, "f")?, &|x| lo + x * (hi - lo))
-            }
-            "levels" => {
-                let (lo, hi) = (num(1, 0.0)?, num(2, 1.0)?);
-                let r = (hi - lo).max(1e-6);
-                map1(&self.field(need(0)?, "f")?, &|x| ((x - lo) / r).clamp(0.0, 1.0))
-            }
-            "threshold" => {
-                let (t, soft) = (num(1, 0.5)?, num(2, 0.05)?.max(1e-4));
-                map1(&self.field(need(0)?, "f")?, &|x| {
-                    let s = ((x - (t - soft)) / (2.0 * soft)).clamp(0.0, 1.0);
-                    s * s * (3.0 - 2.0 * s)
-                })
-            }
-            "contrast" => {
-                let k = num(1, 1.5)?;
-                map1(&self.field(need(0)?, "f")?, &|x| ((x - 0.5) * k + 0.5).clamp(0.0, 1.0))
-            }
-            "pow" => {
-                let e = num(1, 2.0)?;
-                map1(&self.field(need(0)?, "f")?, &|x| x.max(0.0).powf(e))
-            }
-            "clamp" => {
-                let (lo, hi) = (num(1, 0.0)?, num(2, 1.0)?);
-                if lo > hi {
-                    return Err(format!("lo ({lo}) is above hi ({hi}); swap them"));
+            "invert" | "remap" | "levels" | "threshold" | "contrast" | "pow" | "clamp" => {
+                let op = match name {
+                    "invert" => MapOp::Invert,
+                    "remap" => MapOp::Remap(num(1, 0.0)?, num(2, 1.0)?),
+                    "levels" => MapOp::Levels(num(1, 0.0)?, num(2, 1.0)?),
+                    "threshold" => MapOp::Threshold(num(1, 0.5)?, num(2, 0.05)?.max(1e-4)),
+                    "contrast" => MapOp::Contrast(num(1, 1.5)?),
+                    "pow" => MapOp::Pow(num(1, 2.0)?),
+                    _ => {
+                        let (lo, hi) = (num(1, 0.0)?, num(2, 1.0)?);
+                        if lo > hi {
+                            return Err(format!("lo ({lo}) is above hi ({hi}); swap them"));
+                        }
+                        MapOp::Clamp(lo, hi)
+                    }
+                };
+                match need(0)? {
+                    Value::Mask(m) => Value::Mask(Arc::new(Mask::Map(op, m.clone()))),
+                    v => map1(&self.field(v, "f")?, &|x| op.apply(x)),
                 }
-                map1(&self.field(need(0)?, "f")?, &|x| x.max(lo).min(hi))
+            }
+            "up" | "edge" | "crevice" | "near_ground" | "piece" => {
+                let (word, param, seed) = match name {
+                    "up" => (Word::Up, 0.0, 0),
+                    "edge" => (Word::Edge, num(0, 0.02)?.max(1e-4), 0),
+                    "crevice" => (Word::Crevice, num(0, 0.02)?.max(1e-4), 0),
+                    "near_ground" => (Word::NearGround, num(0, 0.3)?.max(1e-4), 0),
+                    _ => (Word::Piece, 0.0, num(0, 0.0)? as u32),
+                };
+                Value::Mask(Arc::new(Mask::Word(word, param, seed)))
             }
             "blur" => {
                 let r = ((num(1, 0.01)?.clamp(0.0, 1.0) * n as f32).round() as usize).clamp(1, n.max(2) / 2);
@@ -578,6 +613,10 @@ impl Ctx {
                 });
                 Value::Field(Arc::new(out))
             }
+            "max" | "min" if matches!(need(0)?, Value::Mask(_)) || matches!(need(1)?, Value::Mask(_)) => {
+                let (x, y) = (to_mask(need(0)?, "a")?, to_mask(need(1)?, "b")?);
+                Value::Mask(Arc::new(if name == "max" { Mask::Max(x, y) } else { Mask::Min(x, y) }))
+            }
             "max" | "min" => {
                 let (x, y) = (self.field(need(0)?, "a")?, self.field(need(1)?, "b")?);
                 let mx = name == "max";
@@ -585,6 +624,14 @@ impl Ctx {
             }
             "mix" => {
                 let (x, y) = (need(0)?.clone(), need(1)?.clone());
+                let surfacey = |v: &Option<Value>| matches!(v, Some(Value::Mask(_) | Value::SMat(_)));
+                if surfacey(&a[0]) || surfacey(&a[1]) || surfacey(&a[2]) {
+                    let t = a[2].clone().unwrap_or(Value::Num(0.5));
+                    return match (&x, &y) {
+                        (Value::Mat(_) | Value::SMat(_), Value::Mat(_) | Value::SMat(_)) => self.builtin("layer", vec![x, y, t], vec![]),
+                        _ => Ok(Value::Mask(Arc::new(Mask::Mix(to_mask(&x, "a")?, to_mask(&y, "b")?, to_mask(&t, "t")?)))),
+                    };
+                }
                 let t = fieldv(self, 2, 0.5)?;
                 match (&x, &y) {
                     (Value::Mat(_), Value::Mat(_)) => return self.builtin("layer", vec![x, y, Value::Field(t)], vec![]),
@@ -651,6 +698,20 @@ impl Ctx {
                     base_share: None,
                 }))
             }
+            "layer" if matches!(need(0)?, Value::SMat(_)) || matches!(need(1)?, Value::SMat(_)) || matches!(a[2], Some(Value::Mask(_))) => {
+                let mask = match &a[2] {
+                    None => Arc::new(Mask::Num(1.0)),
+                    Some(v) => to_mask(v, "mask")?,
+                };
+                Value::SMat(Arc::new(MatNode::Layer { base: node(need(0)?, "base")?, top: node(need(1)?, "top")?, mask }))
+            }
+            "wet" if matches!(need(0)?, Value::SMat(_)) || matches!(a[1], Some(Value::Mask(_))) => {
+                let amount = match &a[1] {
+                    None => Arc::new(Mask::Num(0.5)),
+                    Some(v) => to_mask(v, "amount")?,
+                };
+                Value::SMat(Arc::new(MatNode::Wet { m: node(need(0)?, "m")?, amount }))
+            }
             "layer" => {
                 let base = mat(need(0)?, "base")?;
                 let top = mat(need(1)?, "top")?;
@@ -698,9 +759,27 @@ impl Ctx {
     }
 }
 
+fn to_mask(v: &Value, what: &str) -> Result<Arc<Mask>, String> {
+    match v {
+        Value::Num(x) => Ok(Arc::new(Mask::Num(*x))),
+        Value::Field(f) => Ok(Arc::new(Mask::Tile(f.clone()))),
+        Value::Mask(m) => Ok(m.clone()),
+        other => Err(format!("'{what}' must be a number, field or surface mask to combine with a surface word, got a {}", other.type_name())),
+    }
+}
+
+fn node(v: &Value, what: &str) -> Result<Arc<MatNode>, String> {
+    match v {
+        Value::Mat(m) => Ok(Arc::new(MatNode::Tile(m.clone()))),
+        Value::SMat(n) => Ok(n.clone()),
+        other => Err(format!("'{what}' must be a material, got a {}", other.type_name())),
+    }
+}
+
 fn mat(v: &Value, what: &str) -> Result<Arc<Material>, String> {
     match v {
         Value::Mat(m) => Ok(m.clone()),
+        Value::SMat(_) => Err(format!("'{what}' is layered by surface words (up, edge, ...), so it has no single image; this step works only on materials without them")),
         other => Err(format!("'{what}' must be a material, got a {} (make one with material(...) or a recipe like stone())", other.type_name())),
     }
 }

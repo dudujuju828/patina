@@ -16,6 +16,7 @@ mod png;
 mod render;
 mod report;
 mod serve;
+mod surface;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

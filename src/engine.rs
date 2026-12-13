@@ -24,6 +24,10 @@ pub struct Evaluated {
     pub notes: Vec<String>,
     /// Metres one texture covers (the script may set `tile`).
     pub tile: f32,
+    /// The output layered by surface words, if it uses them (`mat` is then its flat stand-in).
+    pub tree: Option<Arc<crate::surface::MatNode>>,
+    /// How `apply` projects patterns: "world" or "pieces" (each piece in its own frame).
+    pub project: String,
 }
 
 fn prelude() -> Result<&'static [Stmt], String> {
@@ -54,8 +58,22 @@ fn evaluate_in(ctx: &mut Ctx, src: &str, size: usize) -> Result<Evaluated, Strin
     ctx.run(&prog, true)?;
     let name = if ctx.globals.contains_key("out") { "out".to_string() } else { ctx.last.clone().ok_or("the script assigns nothing; end with `out = some_material`")? };
     let mut notes = Vec::new();
+    let mut tree = None;
     let mat = match ctx.get(&name).cloned() {
         Some(Value::Mat(m)) => m,
+        Some(Value::SMat(t)) => {
+            let mut words = Vec::new();
+            t.words(&mut words);
+            let names: Vec<&str> = words.iter().map(|w| w.name()).collect();
+            notes.push(format!(
+                "uses surface words ({}): without a model they read as 0 (piece as 0.5), so layers they place don't show here; `patina apply` puts them on the real surface and reports their coverage per part",
+                names.join(", ")
+            ));
+            let m = ctx.flatten(&t)?;
+            tree = Some(t);
+            m
+        }
+        Some(Value::Mask(_)) => return Err(format!("'{name}' is a surface mask; the output must be a material (use the mask in layer(base, top, mask))")),
         Some(Value::Color(c)) => {
             notes.push(format!("'{name}' is a colour, so it was wrapped as material(color={name}) with default roughness 0.5"));
             Arc::new(Material {
@@ -94,6 +112,15 @@ fn evaluate_in(ctx: &mut Ctx, src: &str, size: usize) -> Result<Evaluated, Strin
         tile: match ctx.get("tile") {
             Some(Value::Num(t)) if *t > 0.0 => *t,
             _ => 1.0,
+        },
+        tree,
+        project: match ctx.get("project") {
+            None => "world".to_string(),
+            Some(Value::Str(s)) if s == "world" || s == "pieces" => s.clone(),
+            Some(v) => {
+                let shown = if let Value::Str(s) = v { format!("\"{s}\"") } else { format!("a {}", v.type_name()) };
+                return Err(format!("project must be \"world\" (patterns fixed in world space) or \"pieces\" (each separate piece gets its own frame, long side along the pattern's x, e.g. wood grain along each board); got {shown}"));
+            }
         },
     })
 }

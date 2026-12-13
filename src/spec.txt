@@ -16,7 +16,15 @@ Material: material(color="#808080", rough=0.5, metal=0, height=0.5, normal=1, ki
   kind enables range checks: stone moss bark plaster matte wood rust metal polished foliage
 Recipes (prelude): stone(scale=5,seed,dark,light,matte=0.88) moss(clump=0.03,seed,deep,lush,dry)
   bark(plate=0.08,seed,dark,light,along=4) plaster(seed,dark,light,matte=0.92) iron(seed,dark,light,polish=0.35) rust(seed)
-  leaves(leaf=0.06,seed,deep,mid,light)
+  leaves(leaf=0.06,seed,deep,mid,light) wood(ring=0.04,seed,light,dark) (grain along x)
+Surface words, measured on the model by `patina apply` (elsewhere they read 0, piece() 0.5):
+  up() facing up 0..1   edge(width=0.02) near convex edges   crevice(width=0.02) in inside corners and folds
+  near_ground(height=0.3) near the model's lowest point   piece(seed) one random value per separate piece
+  Combine them with + - * max min mix threshold levels ... and patterns; use them as layer masks or wet amounts:
+  out = rock | layer(moss(), (up() + crevice(0.05)) * noise(4, octaves=3) | threshold(0.4, soft=0.1))
+  project = "world" (default: patterns fixed in the world, texture up = world up) or "pieces" (each separate
+  piece in its own frame, long side along x, own offset: wood grain along every board, no two boards alike)
+Apply: patina apply model.glb --map Part=file.pat (node, mesh or material name; * = every other part)
 Report: colour brightness/saturation/validity, roughness, metal, height, seam score, layer coverage, checks.
 Strict (default): errors (albedo outside sRGB 30..240 on >10%, part-metal on >25%, seam >3) write nothing, exit 3.
 Example:

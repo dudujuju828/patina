@@ -87,6 +87,62 @@ own UV layout:
 It warns when UVs overlap or fall outside 0..1, and when the bake has more pixels per metre than the
 material (the result would look soft). A wrong part name is answered with the names the model has.
 
+## Materials that know the shape
+
+A script can say where things go in words about the surface, which `patina apply` measures on the model:
+
+| Word | Means |
+|---|---|
+| `up()` | how much the surface faces up (0 on walls and undersides, 1 on flat tops) |
+| `edge(width)` | near convex edges and corners, fading out over `width` metres |
+| `crevice(width)` | in inside corners and folds, where steps meet walls |
+| `near_ground(height)` | near the model's lowest point |
+| `piece(seed)` | one random value for each separate piece (each board, each stone) |
+
+and `project = "pieces"` gives every separate piece its own frame, long side along the pattern's x, so
+wood grain runs along each board and no two boards are alike. Words combine with patterns like any
+other value:
+
+```python
+# examples/mossy_monument.pat
+rock = stone(scale=6, seed=2)
+growth = moss(clump=0.03)
+settle = up() * 0.75 + crevice(0.05) + near_ground(0.4) * 0.8
+where = settle * (0.4 + noise(4, octaves=3, seed=9) * 0.6) | threshold(0.5, soft=0.12)
+out = rock | layer(growth, where) | wet(near_ground(0.25) * 0.5)
+```
+
+```
+OK [evaluate 112.0ms, bake 62.4ms, encode 33.2ms, write 9.4ms = 217.0ms] wrote Monument_moss.glb
+- PedestalMonument <- mossy_monument.pat (stone): 456 triangles in 1 piece, 61% of the texture used, 261 px/m
+  - layer moss by up+crevice+near_ground: covers 35.7% of PedestalMonument
+```
+
+![A stone monument with moss on its tops, along the ledges where the steps meet, and creeping up from the ground; the walls stay clean.](docs/images/monument_moss.jpg)
+
+![A garden bench in wood: grain along every board and up the legs, boards in two shades, corners worn pale.](docs/images/bench_shape_aware.jpg)
+
+*Above: `examples/mossy_monument.pat`. Below: `examples/wood_bench.pat` (`project = "pieces"`, `piece()` for
+two shades of board, `edge()` for wear) on a bench with 14 separate pieces.* The report gives each layer's
+real coverage on each part, so an agent can aim for "moss on about a third of it" without looking.
+`patina check` still runs such scripts: the words read as 0 there, and a note says so.
+
+### Against Blender
+
+Baking a procedural material into a model's UVs is what Blender users do with a Cycles bake. On the bench
+above (three parts; colour, roughness and normal; same machine, whole processes, best of several runs;
+`python bench/compare.py <blender> <patina>`):
+
+| Size | Blender 5.1 Cycles bake | `patina apply` | Faster |
+|---|---|---|---|
+| 1024 px | 3.76 s | 169 ms | 22x |
+| 2048 px | 16.3 s | 691 ms | 24x |
+
+The Blender material (Voronoi, noise, colour ramp, bump; 1 sample per texel, CPU; the GPU was no faster
+at these sizes) is simpler than Patina's `stone()`, and Patina's time includes its checks. Blender
+evaluates its nodes exactly at every texel, while Patina samples a tile computed once at
+`--material-size`.
+
 ## For agents: a resident server
 
 ```bash
@@ -116,7 +172,7 @@ For a person editing by hand, `patina watch file.pat --out DIR` does the same on
 |---|---|
 | `patina eval FILE [--out DIR] [--size PX] [--tile M] [--json] [--no-strict] [--no-preview] [--fast]` | Bake maps + preview, print the report |
 | `patina check FILE [--json]` | Report only, write nothing (the fast loop) |
-| `patina apply MODEL.glb --map PART=FILE [--map ...] [--out OUT.glb] [--size PX] [--material-size PX]` | Texture a model's parts |
+| `patina apply MODEL.glb --map PART=FILE [--map ...] [--out OUT.glb] [--size PX] [--material-size PX]` | Texture a model's parts (surface words measured on it) |
 | `patina serve` | MCP server for agents, with the step cache |
 | `patina watch FILE [--out DIR]` | Re-run on every save, reusing unchanged steps |
 | `patina bench FILE` | Timings at 256, 512, 1024 and 2048 px |

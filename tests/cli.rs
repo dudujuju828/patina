@@ -21,6 +21,23 @@ fn same_result_with_any_thread_count() {
 }
 
 #[test]
+fn same_files_with_any_thread_count() {
+    let dir = std::env::temp_dir().join(format!("patina_cli_files_{}", std::process::id()));
+    let mut first: Option<Vec<Vec<u8>>> = None;
+    for t in ["1", "7", "20"] {
+        let out = dir.join(t);
+        let o = out.to_str().unwrap();
+        assert_eq!(patina(&["eval", "examples/mossy_stone.pat", "--size", "256", "--out", o], t).0, 0);
+        let files: Vec<Vec<u8>> = ["albedo.png", "roughness.png", "height.png", "normal.png", "preview.png"].iter().map(|f| std::fs::read(out.join(f)).unwrap()).collect();
+        match &first {
+            None => first = Some(files),
+            Some(f) => assert!(f == &files, "files differ with {t} threads"),
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn exit_codes() {
     assert_eq!(patina(&["check", "examples/stone.pat"], "4").0, 0);
     assert_eq!(patina(&["check", "examples/mistakes.pat"], "4").0, 3);

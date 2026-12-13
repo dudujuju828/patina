@@ -16,6 +16,7 @@ use crate::gltf::{self, Glb, Mat4};
 use crate::json::Json;
 use crate::material::{self, Material};
 use crate::noise::sample;
+use crate::surface::{Mask, MatNode, Point, Word};
 use crate::{par, png, render, report};
 
 pub struct PartMap {
@@ -46,6 +47,10 @@ pub struct PartResult {
     pub used: f32,
     pub px_per_m: f32,
     pub material_px_per_m: f32,
+    /// Separate pieces in the part (connected groups of triangles).
+    pub pieces: usize,
+    /// Each layer's kind and the share of the part it covers.
+    pub layers: Vec<(String, f32)>,
 }
 
 pub struct ApplyResult {
@@ -62,15 +67,20 @@ impl ApplyResult {
             format!("OK [evaluate {:.1}ms, bake {:.1}ms, encode {:.1}ms, write {:.1}ms = {total:.1}ms] wrote {}\n", self.ms[0], self.ms[1], self.ms[2], self.ms[3], out.display());
         for p in &self.parts {
             s += &format!(
-                "- {} <- {} ({}): {} triangles, {:.0}% of the texture used, {:.0} px/m (material {:.0} px/m)\n",
+                "- {} <- {} ({}): {} triangles in {} piece{}, {:.0}% of the texture used, {:.0} px/m (material {:.0} px/m)\n",
                 p.name,
                 p.label,
                 if p.kind.is_empty() { "no kind" } else { &p.kind },
                 p.triangles,
+                p.pieces,
+                if p.pieces == 1 { "" } else { "s" },
                 p.used * 100.0,
                 p.px_per_m,
                 p.material_px_per_m
             );
+            for (k, c) in &p.layers {
+                s += &format!("  - layer {k}: covers {:.1}% of {}\n", c * 100.0, p.name);
+            }
         }
         if !self.unmatched.is_empty() {
             s += &format!("- unchanged (no --map matched): {}\n", self.unmatched.join(", "));
@@ -94,6 +104,16 @@ impl ApplyResult {
                     ("texture_used", Json::Num((p.used * 1000.0).round() as f64 / 1000.0)),
                     ("px_per_m", Json::Num(p.px_per_m.round() as f64)),
                     ("material_px_per_m", Json::Num(p.material_px_per_m.round() as f64)),
+                    ("pieces", Json::Num(p.pieces as f64)),
+                    (
+                        "layers",
+                        Json::Arr(
+                            p.layers
+                                .iter()
+                                .map(|(k, c)| Json::obj(vec![("kind", Json::Str(k.clone())), ("coverage", Json::Num((*c as f64 * 10000.0).round() / 10000.0))]))
+                                .collect(),
+                        ),
+                    ),
                 ])
             })
             .collect();
@@ -115,13 +135,6 @@ impl ApplyResult {
         ])
         .dump()
     }
-}
-
-struct Evaluated {
-    label: String,
-    mat: Arc<Material>,
-    normals: Vec<[f32; 3]>,
-    tile: f32,
 }
 
 fn xform_point(m: &Mat4, p: [f32; 3]) -> [f32; 3] {
@@ -162,6 +175,396 @@ fn linear_parts(m: &Mat4) -> ([f32; 9], [f32; 9]) {
     (a, [n0[0], n0[1], n0[2], n1[0], n1[1], n1[2], n2[0], n2[1], n2[2]])
 }
 
+/// A script ready to bake: its material tree with each tile material's normal map worked out once.
+struct Shader {
+    label: String,
+    leaves: Vec<Leaf>,
+    root: Node,
+    /// Kind of the top material of each layer, by slot.
+    slots: Vec<String>,
+    words: Vec<Word>,
+    tile: f32,
+    pieces: bool,
+    /// The flat stand-in, for kind and texel-density reports.
+    flat: Arc<Material>,
+}
+
+struct Leaf {
+    mat: Arc<Material>,
+    normals: Vec<[f32; 3]>,
+    s: usize,
+}
+
+enum Node {
+    Leaf(usize),
+    Layer { base: Box<Node>, top: Box<Node>, mask: Arc<Mask>, slot: usize },
+    Wet { m: Box<Node>, amount: Arc<Mask> },
+}
+
+impl Shader {
+    fn new(ev: &engine::Evaluated, label: &str, n: usize) -> Shader {
+        fn build(t: &MatNode, leaves: &mut Vec<Leaf>, slots: &mut Vec<String>, n: usize) -> Node {
+            match t {
+                MatNode::Tile(m) => {
+                    let i = match leaves.iter().position(|l| Arc::ptr_eq(&l.mat, m)) {
+                        Some(i) => i,
+                        None => {
+                            leaves.push(Leaf { mat: m.clone(), normals: material::normal_map(&m.height, n, m.normal_strength), s: n });
+                            leaves.len() - 1
+                        }
+                    };
+                    Node::Leaf(i)
+                }
+                MatNode::Layer { base, top, mask } => {
+                    let slot = slots.len();
+                    let mut words = Vec::new();
+                    mask.words(&mut words);
+                    let kind = if top.kind().is_empty() { "layer".to_string() } else { top.kind() };
+                    slots.push(if words.is_empty() { kind } else { format!("{kind} by {}", words.iter().map(|w| w.name()).collect::<Vec<_>>().join("+")) });
+                    Node::Layer { base: Box::new(build(base, leaves, slots, n)), top: Box::new(build(top, leaves, slots, n)), mask: mask.clone(), slot }
+                }
+                MatNode::Wet { m, amount } => Node::Wet { m: Box::new(build(m, leaves, slots, n)), amount: amount.clone() },
+            }
+        }
+        let tree = ev.tree.clone().unwrap_or_else(|| Arc::new(MatNode::Tile(ev.mat.clone())));
+        let (mut leaves, mut slots) = (Vec::new(), Vec::new());
+        let root = build(&tree, &mut leaves, &mut slots, n);
+        let mut words = Vec::new();
+        tree.words(&mut words);
+        Shader { label: label.to_string(), leaves, root, slots, words, tile: ev.tile, pieces: ev.project == "pieces", flat: ev.mat.clone() }
+    }
+}
+
+/// One shaded texel: colour, roughness, metal and a normal in projection space.
+struct Shade {
+    col: [f32; 3],
+    rough: f32,
+    metal: f32,
+    nrm: [f32; 3],
+}
+
+/// The surface at one texel, as masks and tile leaves see it.
+struct Texel<'a> {
+    /// Position and normal in projection space (world, or the piece's own frame).
+    ln: [f32; 3],
+    w: [f32; 3],
+    uv: [(f32, f32); 3],
+    wp: [f32; 3],
+    wn: [f32; 3],
+    tri: usize,
+    piece: u32,
+    s: usize,
+    geo: &'a Geo,
+}
+
+impl Point for Texel<'_> {
+    fn tile(&self, f: &crate::material::Field) -> f32 {
+        let mut v = 0.0;
+        for pi in 0..3 {
+            if self.w[pi] >= 1e-4 {
+                v += self.w[pi] * sample(f, self.s, self.uv[pi].0, self.uv[pi].1);
+            }
+        }
+        v
+    }
+
+    fn word(&self, w: Word, param: f32, seed: u32) -> f32 {
+        let smooth_fall = |d: f32| {
+            let t = (d / param).clamp(0.0, 1.0);
+            1.0 - t * t * (3.0 - 2.0 * t)
+        };
+        match w {
+            Word::Up => self.wn[1].max(0.0),
+            Word::NearGround => smooth_fall(self.wp[1] - self.geo.ymin),
+            Word::Piece => (crate::eval::mix(crate::eval::mix(77, self.piece as u64), seed as u64) >> 40) as f32 / (1u64 << 24) as f32,
+            Word::Edge | Word::Crevice => {
+                let want_convex = w == Word::Edge;
+                let (a, b) = (self.geo.tri_feat_start[self.tri] as usize, self.geo.tri_feat_start[self.tri + 1] as usize);
+                let mut d = f32::MAX;
+                for &e in &self.geo.tri_feat[a..b] {
+                    let f = &self.geo.feats[e as usize];
+                    if f.2 == want_convex {
+                        d = d.min(seg_dist(self.wp, f.0, f.1));
+                    }
+                }
+                if d == f32::MAX {
+                    0.0
+                } else {
+                    smooth_fall(d)
+                }
+            }
+        }
+    }
+}
+
+fn seg_dist(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
+    let ab = sub(b, a);
+    let t = (dot(sub(p, a), ab) / dot(ab, ab).max(1e-20)).clamp(0.0, 1.0);
+    let q = sub(p, [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t]);
+    dot(q, q).sqrt()
+}
+
+fn shade(node: &Node, sh: &Shader, tx: &Texel, cov: &mut [f64]) -> Shade {
+    match node {
+        Node::Leaf(i) => {
+            let l = &sh.leaves[*i];
+            let (mut col, mut ro, mut me, mut nw) = ([0.0f32; 3], 0.0f32, 0.0f32, [0.0f32; 3]);
+            let ln = tx.ln;
+            for pi in 0..3 {
+                let w = tx.w[pi];
+                if w < 1e-4 {
+                    continue;
+                }
+                let (u, v) = tx.uv[pi];
+                let c = render::sample3(&l.mat.color, l.s, u, v);
+                for ch in 0..3 {
+                    col[ch] += w * c[ch];
+                }
+                ro += w * sample(&l.mat.rough, l.s, u, v);
+                me += w * sample(&l.mat.metal, l.s, u, v);
+                // Whiteout blend: each projection's tangent-space normal, swizzled into projection space.
+                let tn = render::sample3(&l.normals, l.s, u, v);
+                let wv = match pi {
+                    0 => {
+                        let a = [tn[0] + ln[2], tn[1] + ln[1], tn[2].abs() * ln[0]];
+                        [a[2], a[1], a[0]]
+                    }
+                    1 => {
+                        let a = [tn[0] + ln[0], tn[1] + ln[2], tn[2].abs() * ln[1]];
+                        [a[0], a[2], a[1]]
+                    }
+                    _ => [tn[0] + ln[0], tn[1] + ln[1], tn[2].abs() * ln[2]],
+                };
+                for ch in 0..3 {
+                    nw[ch] += w * wv[ch];
+                }
+            }
+            Shade { col, rough: ro, metal: me, nrm: norm(nw) }
+        }
+        Node::Layer { base, top, mask, slot } => {
+            let m = mask.at(tx).clamp(0.0, 1.0);
+            cov[*slot] += m as f64;
+            if m <= 0.0 {
+                return shade(base, sh, tx, cov);
+            }
+            let t = shade(top, sh, tx, cov);
+            if m >= 1.0 {
+                return t;
+            }
+            let b = shade(base, sh, tx, cov);
+            let l = |x: f32, y: f32| x + (y - x) * m;
+            Shade {
+                col: [l(b.col[0], t.col[0]), l(b.col[1], t.col[1]), l(b.col[2], t.col[2])],
+                rough: l(b.rough, t.rough),
+                metal: l(b.metal, t.metal),
+                nrm: norm([l(b.nrm[0], t.nrm[0]), l(b.nrm[1], t.nrm[1]), l(b.nrm[2], t.nrm[2])]),
+            }
+        }
+        Node::Wet { m, amount } => {
+            let a = amount.at(tx).clamp(0.0, 1.0);
+            let mut s = shade(m, sh, tx, cov);
+            let d = 1.0 - 0.35 * a;
+            s.col = s.col.map(|c| c * d);
+            s.rough *= 1.0 - 0.6 * a;
+            s
+        }
+    }
+}
+
+/// What the surface words and piece frames need from a part's geometry.
+struct Geo {
+    ymin: f32,
+    piece_of_tri: Vec<u32>,
+    /// Per piece: rows of the rotation into its frame, its centre, and a random offset.
+    frames: Vec<([[f32; 3]; 3], [f32; 3], [f32; 3])>,
+    feats: Vec<([f32; 3], [f32; 3], bool)>,
+    tri_feat_start: Vec<u32>,
+    tri_feat: Vec<u32>,
+}
+
+/// Eigenvectors of a symmetric 3x3 matrix (Jacobi), sorted by eigenvalue, largest first.
+fn eigen3(mut a: [[f64; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0f64]];
+    for _ in 0..32 {
+        let (mut p, mut q, mut big) = (0, 1, 0.0);
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            if a[i][j].abs() > big {
+                big = a[i][j].abs();
+                p = i;
+                q = j;
+            }
+        }
+        if big < 1e-15 {
+            break;
+        }
+        let th = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
+        let (c, s) = (th.cos(), th.sin());
+        for k in 0..3 {
+            let (akp, akq) = (a[k][p], a[k][q]);
+            a[k][p] = c * akp - s * akq;
+            a[k][q] = s * akp + c * akq;
+        }
+        for k in 0..3 {
+            let (apk, aqk) = (a[p][k], a[q][k]);
+            a[p][k] = c * apk - s * aqk;
+            a[q][k] = s * apk + c * aqk;
+        }
+        for k in 0..3 {
+            let (vkp, vkq) = (v[k][p], v[k][q]);
+            v[k][p] = c * vkp - s * vkq;
+            v[k][q] = s * vkp + c * vkq;
+        }
+    }
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&i, &j| a[j][j].partial_cmp(&a[i][i]).unwrap_or(std::cmp::Ordering::Equal));
+    let col = |i: usize| [v[0][i] as f32, v[1][i] as f32, v[2][i] as f32];
+    let (e0, e1) = (norm(col(order[0])), norm(col(order[1])));
+    let e2 = norm(cross(e0, e1));
+    [e0, norm(cross(e2, e0)), e2]
+}
+
+fn build_geo(p: &[[f32; 3]], idx: &[u32], ymin: f32, want_frames: bool, want_feats: bool) -> Geo {
+    let tris = idx.len() / 3;
+    // Weld vertices that share a position (to a tenth of a millimetre).
+    let mut ids: std::collections::HashMap<[i64; 3], u32> = std::collections::HashMap::new();
+    let wid: Vec<u32> = p
+        .iter()
+        .map(|v| {
+            let k = v.map(|x| (x as f64 * 1e4).round() as i64);
+            let next = ids.len() as u32;
+            *ids.entry(k).or_insert(next)
+        })
+        .collect();
+    let nw = ids.len();
+    // Pieces: groups of triangles connected through welded vertices.
+    let mut parent: Vec<u32> = (0..nw as u32).collect();
+    fn find(par: &mut [u32], mut x: u32) -> u32 {
+        while par[x as usize] != x {
+            par[x as usize] = par[par[x as usize] as usize];
+            x = par[x as usize];
+        }
+        x
+    }
+    for t in 0..tris {
+        let a = find(&mut parent, wid[idx[t * 3] as usize]);
+        for k in 1..3 {
+            let b = find(&mut parent, wid[idx[t * 3 + k] as usize]);
+            if a != b {
+                parent[b as usize] = a;
+            }
+        }
+    }
+    let mut label = vec![u32::MAX; nw];
+    let mut pieces = 0u32;
+    let piece_of_tri: Vec<u32> = (0..tris)
+        .map(|t| {
+            let r = find(&mut parent, wid[idx[t * 3] as usize]) as usize;
+            if label[r] == u32::MAX {
+                label[r] = pieces;
+                pieces += 1;
+            }
+            label[r]
+        })
+        .collect();
+    let mut frames = Vec::new();
+    if want_frames {
+        let mut acc = vec![(0.0f64, [0.0f64; 3], [[0.0f64; 3]; 3]); pieces as usize];
+        for t in 0..tris {
+            let (a, b, c) = (p[idx[t * 3] as usize], p[idx[t * 3 + 1] as usize], p[idx[t * 3 + 2] as usize]);
+            let ar = 0.5 * dot(cross(sub(b, a), sub(c, a)), cross(sub(b, a), sub(c, a))).sqrt() as f64 + 1e-12;
+            let cen = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
+            let e = &mut acc[piece_of_tri[t] as usize];
+            for q in [a, b, c, cen] {
+                e.0 += ar;
+                for i in 0..3 {
+                    e.1[i] += ar * q[i] as f64;
+                    for j in 0..3 {
+                        e.2[i][j] += ar * q[i] as f64 * q[j] as f64;
+                    }
+                }
+            }
+        }
+        for (pi, (w, s1, s2)) in acc.iter().enumerate() {
+            let m = s1.map(|x| x / w);
+            let mut cv = [[0.0f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    cv[i][j] = s2[i][j] / w - m[i] * m[j];
+                }
+            }
+            let h = |k: u64| (crate::eval::mix(crate::eval::mix(91, pi as u64), k) >> 40) as f32 / (1u64 << 24) as f32 * 7.0;
+            frames.push((eigen3(cv), m.map(|x| x as f32), [h(1), h(2), h(3)]));
+        }
+    }
+    let (mut feats, mut tri_feat_start, mut tri_feat) = (Vec::new(), vec![0u32], Vec::new());
+    if want_feats {
+        let fnorm: Vec<[f32; 3]> =
+            (0..tris).map(|t| norm(cross(sub(p[idx[t * 3 + 1] as usize], p[idx[t * 3] as usize]), sub(p[idx[t * 3 + 2] as usize], p[idx[t * 3] as usize])))).collect();
+        let cen = |t: usize| {
+            let (a, b, c) = (p[idx[t * 3] as usize], p[idx[t * 3 + 1] as usize], p[idx[t * 3 + 2] as usize]);
+            [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0]
+        };
+        let mut edges: std::collections::HashMap<(u32, u32), (Vec<u32>, [f32; 3], [f32; 3])> = std::collections::HashMap::new();
+        let mut order: Vec<(u32, u32)> = Vec::new();
+        for t in 0..tris {
+            for k in 0..3 {
+                let (va, vb) = (idx[t * 3 + k] as usize, idx[t * 3 + (k + 1) % 3] as usize);
+                let (a, b) = (wid[va], wid[vb]);
+                if a == b {
+                    continue;
+                }
+                let key = (a.min(b), a.max(b));
+                let e = edges.entry(key).or_insert_with(|| {
+                    order.push(key);
+                    (Vec::new(), p[va], p[vb])
+                });
+                e.0.push(t as u32);
+            }
+        }
+        let mut at_vertex: Vec<Vec<u32>> = vec![Vec::new(); nw];
+        let cos_limit = 25f32.to_radians().cos();
+        for key in &order {
+            let (ts, a, b) = &edges[key];
+            let convex = match ts.as_slice() {
+                [t] => {
+                    let _ = t;
+                    Some(true) // an open border reads as an edge
+                }
+                [t1, t2] => {
+                    let (n1, n2) = (fnorm[*t1 as usize], fnorm[*t2 as usize]);
+                    if dot(n1, n2) > cos_limit {
+                        None
+                    } else {
+                        let side = dot(sub(cen(*t2 as usize), cen(*t1 as usize)), n1);
+                        Some(side < 0.0)
+                    }
+                }
+                _ => None,
+            };
+            if let Some(cv) = convex {
+                let i = feats.len() as u32;
+                feats.push((*a, *b, cv));
+                at_vertex[key.0 as usize].push(i);
+                at_vertex[key.1 as usize].push(i);
+            }
+        }
+        for t in 0..tris {
+            let start = tri_feat.len();
+            for k in 0..3 {
+                for &f in &at_vertex[wid[idx[t * 3 + k] as usize] as usize] {
+                    if !tri_feat[start..].contains(&f) {
+                        tri_feat.push(f);
+                    }
+                }
+            }
+            tri_feat_start.push(tri_feat.len() as u32);
+        }
+    } else {
+        tri_feat_start = vec![0; tris + 1];
+    }
+    Geo { ymin, piece_of_tri, frames, feats, tri_feat_start, tri_feat }
+}
+
 struct Baked {
     albedo: Vec<f32>,
     orm: Vec<f32>,
@@ -171,14 +574,24 @@ struct Baked {
     outside: f32,
     tris: usize,
     px_per_m: f32,
+    pieces: usize,
+    /// Share of the part each layer covers (slot order).
+    coverage: Vec<f32>,
 }
 
 #[derive(Clone, Copy)]
-struct Ptr(*mut f32, *mut u8);
-unsafe impl Send for Ptr {}
-unsafe impl Sync for Ptr {}
+struct Ptr<T>(*mut T);
+unsafe impl<T> Send for Ptr<T> {}
+unsafe impl<T> Sync for Ptr<T> {}
 
-fn bake(g: &Glb, prim: &Json, world: &Mat4, ev: &Evaluated, r: usize, part: &str) -> Result<Baked, String> {
+/// Positions of a primitive in world space.
+fn world_positions(g: &Glb, prim: &Json, world: &Mat4) -> Result<Vec<[f32; 3]>, String> {
+    let a = prim.get("attributes").and_then(|a| a.get("POSITION")).and_then(|v| v.num()).ok_or("a part has no positions")? as usize;
+    let pos = g.floats(a, 3)?;
+    Ok((0..pos.len() / 3).map(|i| xform_point(world, [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]])).collect())
+}
+
+fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, ymin: f32) -> Result<Baked, String> {
     let attrs = prim.get("attributes").ok_or("primitive has no attributes")?;
     let acc = |k: &str| attrs.get(k).and_then(|v| v.num()).map(|v| v as usize);
     if prim.get("mode").and_then(|m| m.num()).unwrap_or(4.0) != 4.0 {
@@ -307,15 +720,13 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, ev: &Evaluated, r: usize, part: &str
     }
 
     let t_r = Instant::now();
-    let (s, tile) = (ev.mat.rough.len().isqrt(), ev.tile);
-    let mut albedo = vec![0.0f32; r * r * 3];
-    let mut orm = vec![0.0f32; r * r * 3];
-    let mut nrm = vec![0.0f32; r * r * 3];
-    let mut cov = vec![0u8; r * r];
+    // Rasterise: which triangle each texel shows, and where in it.
+    let mut texel_tri = vec![u32::MAX; r * r];
+    let mut texel_bary = vec![[0.0f32; 2]; r * r];
     let overlaps = Mutex::new(0usize);
-    let ptrs = [Ptr(albedo.as_mut_ptr(), cov.as_mut_ptr()), Ptr(orm.as_mut_ptr(), cov.as_mut_ptr()), Ptr(nrm.as_mut_ptr(), cov.as_mut_ptr())];
+    let (tp, bp) = (Ptr(texel_tri.as_mut_ptr()), Ptr(texel_bary.as_mut_ptr()));
     par::for_range(bands, 1, &|b0, b1| {
-        let pt = ptrs;
+        let (tp, bp) = (tp, bp);
         let mut ov = 0usize;
         for band in b0..b1 {
             let (ylo, yhi) = (band * BAND, ((band + 1) * BAND).min(r));
@@ -341,73 +752,17 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, ev: &Evaluated, r: usize, part: &str
                         let e = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0) * (fy - a.1) - (b.1 - a.1) * (fx - a.0);
                         let w0 = e(q[1], q[2]) / area;
                         let w1 = e(q[2], q[0]) / area;
-                        let w2 = 1.0 - w0 - w1;
-                        if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                        if w0 < -1e-4 || w1 < -1e-4 || 1.0 - w0 - w1 < -1e-4 {
                             continue;
                         }
-                        let mixv =
-                            |a: [f32; 3], b: [f32; 3], c: [f32; 3]| [a[0] * w0 + b[0] * w1 + c[0] * w2, a[1] * w0 + b[1] * w1 + c[1] * w2, a[2] * w0 + b[2] * w1 + c[2] * w2];
-                        let wp = mixv(p[k[0]], p[k[1]], p[k[2]]);
-                        let wn = norm(mixv(n[k[0]], n[k[1]], n[k[2]]));
-                        let t3 = |i: usize| [tan[k[i]][0], tan[k[i]][1], tan[k[i]][2]];
-                        let wt = mixv(t3(0), t3(1), t3(2));
-                        let tw = tan[k[0]][3];
-                        // Triplanar weights: how much the surface faces X, Y and Z.
-                        let wx = wn[0].abs().powi(4);
-                        let wy = wn[1].abs().powi(4);
-                        let wz = wn[2].abs().powi(4);
-                        let ws = (wx + wy + wz).max(1e-12);
-                        let w = [wx / ws, wy / ws, wz / ws];
-                        // Texture coordinates per projection; "up" in the texture is +Y in the world.
-                        let uvs = [(wp[2] / tile, -wp[1] / tile), (wp[0] / tile, -wp[2] / tile), (wp[0] / tile, -wp[1] / tile)];
-                        let (mut col, mut ro, mut me, mut nw) = ([0.0f32; 3], 0.0f32, 0.0f32, [0.0f32; 3]);
-                        for pi in 0..3 {
-                            if w[pi] < 1e-4 {
-                                continue;
-                            }
-                            let (u, v) = (uvs[pi].0.rem_euclid(1.0), uvs[pi].1.rem_euclid(1.0));
-                            let c = render::sample3(&ev.mat.color, s, u, v);
-                            for ch in 0..3 {
-                                col[ch] += w[pi] * c[ch];
-                            }
-                            ro += w[pi] * sample(&ev.mat.rough, s, u, v);
-                            me += w[pi] * sample(&ev.mat.metal, s, u, v);
-                            // Whiteout blend: each projection's tangent-space normal, swizzled into world space.
-                            let tn = render::sample3(&ev.normals, s, u, v);
-                            let wv = match pi {
-                                0 => {
-                                    let a = [tn[0] + wn[2], tn[1] + wn[1], tn[2].abs() * wn[0]];
-                                    [a[2], a[1], a[0]]
-                                }
-                                1 => {
-                                    let a = [tn[0] + wn[0], tn[1] + wn[2], tn[2].abs() * wn[1]];
-                                    [a[0], a[2], a[1]]
-                                }
-                                _ => [tn[0] + wn[0], tn[1] + wn[1], tn[2].abs() * wn[2]],
-                            };
-                            for ch in 0..3 {
-                                nw[ch] += w[pi] * wv[ch];
-                            }
-                        }
-                        let nw = norm(nw);
-                        // Into the part's tangent space (glTF: bitangent = cross(normal, tangent) * w).
-                        let tt = norm(sub(wt, wn.map(|x| x * dot(wn, wt))));
-                        let bt = cross(wn, tt).map(|x| x * tw);
-                        let ts = norm([dot(nw, tt), dot(nw, bt), dot(nw, wn)]);
                         let o = y * r + x;
                         // SAFETY: rows y belong to this band only; each band is handled by one piece.
                         unsafe {
-                            if *pt[0].1.add(o) != 0 {
+                            if *tp.0.add(o) != u32::MAX {
                                 ov += 1;
                             }
-                            *pt[0].1.add(o) = 1;
-                            for ch in 0..3 {
-                                *pt[0].0.add(o * 3 + ch) = col[ch];
-                                *pt[2].0.add(o * 3 + ch) = ts[ch] * 0.5 + 0.5;
-                            }
-                            *pt[1].0.add(o * 3) = 1.0;
-                            *pt[1].0.add(o * 3 + 1) = ro;
-                            *pt[1].0.add(o * 3 + 2) = me;
+                            *tp.0.add(o) = t;
+                            *bp.0.add(o) = [w0, w1];
                         }
                     }
                 }
@@ -415,9 +770,97 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, ev: &Evaluated, r: usize, part: &str
         }
         *overlaps.lock().unwrap() += ov;
     });
-    let covered = cov.iter().filter(|&&c| c != 0).count();
-
     let raster_ms = t_r.elapsed().as_secs_f64() * 1000.0;
+
+    // What the words and frames need from the geometry.
+    let t_g = Instant::now();
+    let want_feats = sh.words.iter().any(|w| matches!(w, Word::Edge | Word::Crevice));
+    let geo = build_geo(&p, &idx, ymin, sh.pieces, want_feats);
+    let geo_ms = t_g.elapsed().as_secs_f64() * 1000.0;
+
+    // Shade every covered texel by walking the material tree.
+    let t_s = Instant::now();
+    let mut albedo = vec![0.0f32; r * r * 3];
+    let mut orm = vec![0.0f32; r * r * 3];
+    let mut nrm = vec![0.0f32; r * r * 3];
+    let mut cov: Vec<u8> = texel_tri.iter().map(|&t| u8::from(t != u32::MAX)).collect();
+    let (ap, op, np) = (Ptr(albedo.as_mut_ptr()), Ptr(orm.as_mut_ptr()), Ptr(nrm.as_mut_ptr()));
+    let slots = sh.slots.len();
+    let s = sh.leaves.first().map_or(1, |l| l.s);
+    let tile = sh.tile;
+    let sums = par::reduce(
+        r,
+        8,
+        |y0, y1| {
+            let (ap, op, np) = (ap, op, np);
+            let mut acc = vec![0.0f64; slots];
+            for y in y0..y1 {
+                for x in 0..r {
+                    let o = y * r + x;
+                    let t = texel_tri[o];
+                    if t == u32::MAX {
+                        continue;
+                    }
+                    let t = t as usize;
+                    let k = [idx[t * 3] as usize, idx[t * 3 + 1] as usize, idx[t * 3 + 2] as usize];
+                    let [w0, w1] = texel_bary[o];
+                    let w2 = 1.0 - w0 - w1;
+                    let mixv = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| [a[0] * w0 + b[0] * w1 + c[0] * w2, a[1] * w0 + b[1] * w1 + c[1] * w2, a[2] * w0 + b[2] * w1 + c[2] * w2];
+                    let wp = mixv(p[k[0]], p[k[1]], p[k[2]]);
+                    let wn = norm(mixv(n[k[0]], n[k[1]], n[k[2]]));
+                    let t3 = |i: usize| [tan[k[i]][0], tan[k[i]][1], tan[k[i]][2]];
+                    let wt = mixv(t3(0), t3(1), t3(2));
+                    let tw = tan[k[0]][3];
+                    let piece = geo.piece_of_tri[t];
+                    // Projection space: the world, or the piece's own frame (long side along x).
+                    let (lp, ln) = if sh.pieces {
+                        let (rot, c, off) = &geo.frames[piece as usize];
+                        let d = sub(wp, *c);
+                        ([dot(rot[0], d) + off[0], dot(rot[1], d) + off[1], dot(rot[2], d) + off[2]], [dot(rot[0], wn), dot(rot[1], wn), dot(rot[2], wn)])
+                    } else {
+                        (wp, wn)
+                    };
+                    // Triplanar weights: how much the surface faces each axis of projection space.
+                    let (wx, wy, wz) = (ln[0].abs().powi(4), ln[1].abs().powi(4), ln[2].abs().powi(4));
+                    let ws = (wx + wy + wz).max(1e-12);
+                    // Texture coordinates per projection; "up" in the texture is +Y.
+                    let uvs = [(lp[2] / tile, -lp[1] / tile), (lp[0] / tile, -lp[2] / tile), (lp[0] / tile, -lp[1] / tile)];
+                    let tx = Texel { ln, w: [wx / ws, wy / ws, wz / ws], uv: uvs.map(|(u, v)| (u.rem_euclid(1.0), v.rem_euclid(1.0))), wp, wn, tri: t, piece, s, geo: &geo };
+                    let sd = shade(&sh.root, sh, &tx, &mut acc);
+                    let nw = if sh.pieces {
+                        let rot = &geo.frames[piece as usize].0;
+                        norm([
+                            rot[0][0] * sd.nrm[0] + rot[1][0] * sd.nrm[1] + rot[2][0] * sd.nrm[2],
+                            rot[0][1] * sd.nrm[0] + rot[1][1] * sd.nrm[1] + rot[2][1] * sd.nrm[2],
+                            rot[0][2] * sd.nrm[0] + rot[1][2] * sd.nrm[1] + rot[2][2] * sd.nrm[2],
+                        ])
+                    } else {
+                        sd.nrm
+                    };
+                    // Into the part's tangent space (glTF: bitangent = cross(normal, tangent) * w).
+                    let tt = norm(sub(wt, wn.map(|x| x * dot(wn, wt))));
+                    let bt = cross(wn, tt).map(|x| x * tw);
+                    let ts = norm([dot(nw, tt), dot(nw, bt), dot(nw, wn)]);
+                    // SAFETY: each row is written by exactly one piece of the reduce.
+                    unsafe {
+                        for ch in 0..3 {
+                            *ap.0.add(o * 3 + ch) = sd.col[ch];
+                            *np.0.add(o * 3 + ch) = ts[ch] * 0.5 + 0.5;
+                        }
+                        *op.0.add(o * 3) = 1.0;
+                        *op.0.add(o * 3 + 1) = sd.rough;
+                        *op.0.add(o * 3 + 2) = sd.metal;
+                    }
+                }
+            }
+            acc
+        },
+        |a, b| a.iter().zip(&b).map(|(x, y)| x + y).collect(),
+        vec![0.0f64; slots],
+    );
+    let shade_ms = t_s.elapsed().as_secs_f64() * 1000.0;
+    let covered = cov.iter().filter(|&&c| c != 0).count();
+    let coverage: Vec<f32> = sums.iter().map(|&x| (x / covered.max(1) as f64) as f32).collect();
     let t_d = Instant::now();
     // Dilate: spread edge texels outward (8 texels) so filtering and mipmaps never pull in empty
     // texture. Only the growing border is touched, not the whole image.
@@ -472,7 +915,7 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, ev: &Evaluated, r: usize, part: &str
         frontier = next;
     }
     if std::env::var("PATINA_TIMING").is_ok() {
-        eprintln!("  {part}: raster+shade {raster_ms:.1}ms, dilate {:.1}ms", t_d.elapsed().as_secs_f64() * 1000.0);
+        eprintln!("  {part}: raster {raster_ms:.1}ms, geometry {geo_ms:.1}ms, shade {shade_ms:.1}ms, dilate {:.1}ms", t_d.elapsed().as_secs_f64() * 1000.0);
     }
     // Anything still empty: neutral values.
     for o in 0..r * r {
@@ -483,7 +926,8 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, ev: &Evaluated, r: usize, part: &str
         }
     }
     let overlap = *overlaps.lock().unwrap() as f32 / covered.max(1) as f32;
-    Ok(Baked { albedo, orm, normal: nrm, used: covered as f32 / (r * r) as f32, overlap, outside: outside as f32 / idx.len().max(1) as f32, tris, px_per_m })
+    let pieces = geo.piece_of_tri.iter().max().map_or(0, |&m| m as usize + 1);
+    Ok(Baked { albedo, orm, normal: nrm, used: covered as f32 / (r * r) as f32, overlap, outside: outside as f32 / idx.len().max(1) as f32, tris, px_per_m, pieces, coverage })
 }
 
 pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
@@ -492,7 +936,7 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
     }
     let t0 = Instant::now();
     let mut g = gltf::read(&job.model)?;
-    let mut evs: Vec<Evaluated> = Vec::new();
+    let mut evs: Vec<Shader> = Vec::new();
     for m in &job.maps {
         if evs.iter().any(|e| e.label == m.label) {
             continue;
@@ -502,8 +946,7 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
         if job.strict && rep.has_errors() {
             return Err(format!("{} was refused by the strict checks, so nothing was written:\n{}", m.label, rep.text()));
         }
-        let normals = material::normal_map(&ev.mat.height, job.material_size, ev.mat.normal_strength);
-        evs.push(Evaluated { label: m.label.clone(), mat: ev.mat, normals, tile: ev.tile });
+        evs.push(Shader::new(&ev, &m.label, job.material_size));
     }
     let eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -536,6 +979,16 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
             let names: Vec<&str> = users.iter().map(|u| u.0.as_str()).chain([mesh_name.as_str(), mat_name.as_str()]).filter(|s| !s.is_empty()).collect();
             let label = names.first().map(|s| s.to_string()).unwrap_or_else(|| format!("mesh {mi}"));
             let hit = job.maps.iter().position(|m| names.iter().any(|n| *n == m.part)).or_else(|| job.maps.iter().position(|m| m.part == "*"));
+            let has_uv = prim.get("attributes").and_then(|a| a.get("TEXCOORD_0")).is_some();
+            let named = job.maps.iter().any(|m| names.iter().any(|n| *n == m.part));
+            let hit = if !has_uv && !named && hit.is_some() {
+                warnings.push(format!("{label} has no UVs, so '*' left it unchanged; unwrap it (in Sculta: `| unwrap()`) to texture it"));
+                unmatched.push(label.clone());
+                matched_maps[hit.unwrap()] = true;
+                continue;
+            } else {
+                hit
+            };
             match hit {
                 Some(k) => {
                     matched_maps[k] = true;
@@ -563,6 +1016,14 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
         }
     }
 
+    // The model's lowest point, for near_ground().
+    let mut ymin = f32::MAX;
+    for t in &tasks {
+        let prim = &meshes[t.mesh].get("primitives").unwrap().arr()[t.prim];
+        for q in world_positions(&g, prim, &t.world)? {
+            ymin = ymin.min(q[1]);
+        }
+    }
     // Bake every part at once (each bake also splits its own work across the pool).
     let results: Vec<Result<Baked, String>> = std::thread::scope(|sc| {
         let hs: Vec<_> = tasks
@@ -572,7 +1033,7 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
                 sc.spawn(move || {
                     let prim = &meshes[t.mesh].get("primitives").unwrap().arr()[t.prim];
                     let ev = evs.iter().find(|e| e.label == job.maps[t.map].label).unwrap();
-                    bake(g, prim, &t.world, ev, job.size, &t.name)
+                    bake(g, prim, &t.world, ev, job.size, &t.name, ymin)
                 })
             })
             .collect();
@@ -588,7 +1049,7 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
         if b.overlap > 0.02 {
             warnings.push(format!("{}: UV islands overlap on {:.0}% of the texture, so those surfaces share texture; unwrap it without overlaps", t.name, b.overlap * 100.0));
         }
-        let mat_px = ev.mat.rough.len().isqrt() as f32 / ev.tile;
+        let mat_px = ev.flat.rough.len().isqrt() as f32 / ev.tile;
         if b.px_per_m > mat_px * 1.5 {
             warnings.push(format!(
                 "{}: the bake has {:.0} px/m but the material only {:.0} px/m, so it will look soft; raise --material-size to {}",
@@ -655,11 +1116,13 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
         parts.push(PartResult {
             name: t.name.clone(),
             label: job.maps[t.map].label.clone(),
-            kind: ev.mat.kind.clone(),
+            kind: ev.flat.kind.clone(),
             triangles: b.tris,
             used: b.used,
             px_per_m: b.px_per_m,
-            material_px_per_m: ev.mat.rough.len().isqrt() as f32 / ev.tile,
+            material_px_per_m: ev.flat.rough.len().isqrt() as f32 / ev.tile,
+            pieces: b.pieces,
+            layers: ev.slots.iter().cloned().zip(b.coverage.iter().cloned()).collect(),
         });
     }
     if let Some(asset) = g.json.get_mut("asset") {
@@ -778,6 +1241,71 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn apply_cube(src: &str, size: usize) -> ApplyResult {
+        let dir = std::env::temp_dir().join(format!("patina_words_{}_{}", std::process::id(), crate::eval::hstr(src)));
+        std::fs::create_dir_all(&dir).unwrap();
+        cube_glb(&dir.join("cube.glb"));
+        let job = ApplyJob {
+            model: dir.join("cube.glb"),
+            out: dir.join("out.glb"),
+            maps: vec![PartMap { part: "Box".into(), src: src.into(), label: "test".into() }],
+            size,
+            material_size: 64,
+            strict: true,
+            compress: false,
+        };
+        let r = apply(&job, &mut Cache::default()).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        r
+    }
+
+    #[test]
+    fn surface_words_measure_the_real_surface() {
+        // up(): only the top face of the cube faces up, so a layer on up() covers a sixth of it.
+        let r = apply_cube("out = stone() | layer(moss(), up())", 128);
+        let (kind, c) = &r.parts[0].layers[0];
+        assert_eq!(kind, "moss by up");
+        assert!((c - 1.0 / 6.0).abs() < 0.02, "up covers {c}");
+        // edge(): a band along every edge of a 1 m cube; crevice(): none, since a cube has no inside corners.
+        let r = apply_cube("out = stone() | layer(moss(), edge(0.1)) | layer(rust(), crevice(0.1))", 128);
+        let (e, c) = (r.parts[0].layers[1].1, r.parts[0].layers[0].1);
+        assert!(e > 0.05 && e < 0.3, "edge covers {e}");
+        assert!(c < 1e-6, "crevice covers {c}");
+        // near_ground(): the cube's bottom face plus a band up its sides.
+        let r = apply_cube("out = stone() | layer(moss(), near_ground(0.5) | threshold(0.5, soft=0.01))", 128);
+        let g = r.parts[0].layers[0].1;
+        assert!(g > 1.0 / 6.0 && g < 0.5, "near_ground covers {g}");
+        assert_eq!(r.parts[0].pieces, 1);
+    }
+
+    #[test]
+    fn surface_words_without_a_model_are_explained() {
+        let ev = engine::evaluate("out = stone() | layer(moss(), up() | threshold(0.4))", 32, 1.0, &mut Cache::default()).unwrap();
+        assert!(ev.notes.iter().any(|n| n.contains("surface words (up)")), "{:?}", ev.notes);
+        assert!(ev.tree.is_some());
+        let e = engine::evaluate("out = material(rough = blur(up()))", 32, 1.0, &mut Cache::default()).err().unwrap();
+        assert!(e.contains("surface mask") && e.contains("exists only on a model"), "{e}");
+        let e = engine::evaluate("project = \"boards\"\nout = stone()", 32, 1.0, &mut Cache::default()).err().unwrap();
+        assert!(e.contains("\"world\"") && e.contains("\"pieces\""), "{e}");
+    }
+
+    #[test]
+    fn pieces_get_their_own_frames() {
+        let mut cv = [[0.0f64; 3]; 3];
+        cv[0][0] = 1.0;
+        cv[1][1] = 9.0;
+        cv[2][2] = 4.0;
+        let e = eigen3(cv);
+        assert!(e[0][1].abs() > 0.999 && e[1][2].abs() > 0.999, "long axis first: {e:?}");
+        // Two boxes that don't touch are two pieces; with project = "pieces" each gets its own pattern.
+        let p = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [5.0, 0.0, 0.0], [6.0, 0.0, 0.0], [5.0, 1.0, 0.0]];
+        let g = build_geo(&p, &[0, 1, 2, 3, 4, 5], 0.0, true, true);
+        assert_eq!(g.piece_of_tri, vec![0, 1]);
+        assert_ne!(g.frames[0].2, g.frames[1].2, "pieces get different offsets");
+        let r = apply_cube("project = \"pieces\"\nout = bark()", 64);
+        assert_eq!(r.parts[0].pieces, 1);
+    }
+
     #[test]
     fn fuzz_damaged_models_never_panic() {
         let n: usize = std::env::var("PATINA_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
@@ -836,7 +1364,11 @@ mod tests {
             let job = ApplyJob {
                 model: path,
                 out: dir.join("bad_out.glb"),
-                maps: vec![PartMap { part: "*".into(), src: "out = stone()".into(), label: "stone".into() }],
+                maps: vec![PartMap {
+                    part: "*".into(),
+                    src: "project = \"pieces\"\nout = stone() | layer(moss(), up() + edge(0.1) + crevice(0.1) + near_ground() + piece() | threshold(0.6))".into(),
+                    label: "stone".into(),
+                }],
                 size: 64,
                 material_size: 32,
                 strict: true,

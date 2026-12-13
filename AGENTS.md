@@ -19,6 +19,11 @@
    `patina_apply` tool, where map values may be script text). Read `warnings`: overlapping UVs, UVs
    outside 0..1, or a bake sharper than the material (raise `--material-size`). Parts need UVs; in
    Sculta, end a part with `| unwrap()`.
+6. To place layers by shape, use surface words as masks: `up()`, `edge(w)`, `crevice(w)`,
+   `near_ground(h)`, `piece(seed)`. Each part's report lists every layer as "kind by words" with its
+   real coverage; tune thresholds against those numbers. For wood, planks or anything with a grain, set
+   `project = "pieces"` so each separate piece gets its own frame. Members fused into one solid (a
+   Sculta list that overlaps) count as one piece: keep them as separate parts or leave a gap.
 
 Conventions: sizes in recipes are metres; `tile` is the metres one texture covers (default 1, set with
 `--tile` or `tile = 2` in the script). Height 1.0 is 2% of the tile (2 cm on a 1 m tile) at
@@ -39,4 +44,8 @@ strict checks (nothing written).
 - Every built-in result is cached by a key built from its name and its inputs' keys (`src/eval.rs`);
   a new built-in must depend only on its arguments and the size.
 - `patina bench examples/mossy_stone.pat` before and after any change that could cost time.
+- Surface words live in `src/surface.rs`: they build expressions (`Mask`, `MatNode`) that `apply`
+  evaluates per texel (`src/apply.rs`, `shade`). Anything that needs a neighbourhood (blur, warp,
+  cavity) works on patterns only and refuses masks with a message.
+- `python bench/compare.py <blender> <patina>` reruns the Blender comparison.
 - Record progress in `docs/status.md`.
