@@ -55,14 +55,72 @@ pub fn known_kinds() -> Vec<&'static str> {
     KINDS.iter().map(|k| k.0).collect()
 }
 
-fn stats(mut v: Vec<f32>) -> Stats {
-    if v.is_empty() {
-        return Stats { p01: 0.0, mean: 0.0, p99: 0.0 };
+/// Mean and 1st/99th percentiles from a 4096-bin histogram (exact to 1/4096 of the value range), in
+/// linear time instead of a sort. With `keep`, only pixels where keep[k] >= 0.5 count.
+fn stats_masked(v: &[f32], keep: Option<&[f32]>) -> (Stats, usize) {
+    let on = |k: usize| keep.map_or(true, |m| m[k] >= 0.5);
+    let (lo, hi, sum, cnt) = crate::par::reduce(
+        v.len(),
+        65536,
+        |a, b| {
+            let mut r = (f32::MAX, f32::MIN, 0.0f64, 0usize);
+            for k in a..b {
+                if on(k) {
+                    let x = v[k];
+                    r = (r.0.min(x), r.1.max(x), r.2 + x as f64, r.3 + 1);
+                }
+            }
+            r
+        },
+        |p, q| (p.0.min(q.0), p.1.max(q.1), p.2 + q.2, p.3 + q.3),
+        (f32::MAX, f32::MIN, 0.0, 0),
+    );
+    if cnt == 0 {
+        return (Stats { p01: 0.0, mean: 0.0, p99: 0.0 }, 0);
     }
-    let mean = v.iter().sum::<f32>() / v.len() as f32;
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let at = |p: f32| v[((v.len() - 1) as f32 * p) as usize];
-    Stats { p01: at(0.01), mean, p99: at(0.99) }
+    let mean = (sum / cnt as f64) as f32;
+    if hi - lo < 1e-9 {
+        return (Stats { p01: lo, mean, p99: hi }, cnt);
+    }
+    const BINS: usize = 4096;
+    let scale = (BINS - 1) as f32 / (hi - lo);
+    let hist = crate::par::reduce(
+        v.len(),
+        65536,
+        |a, b| {
+            let mut h = vec![0u32; BINS];
+            for k in a..b {
+                if on(k) {
+                    h[((v[k] - lo) * scale) as usize] += 1;
+                }
+            }
+            h
+        },
+        |mut p, q| {
+            if p.is_empty() {
+                return q;
+            }
+            p.iter_mut().zip(q).for_each(|(a, b)| *a += b);
+            p
+        },
+        Vec::new(),
+    );
+    let at = |p: f64| {
+        let target = ((cnt - 1) as f64 * p) as u64;
+        let mut acc = 0u64;
+        for (b, &c) in hist.iter().enumerate() {
+            acc += c as u64;
+            if acc > target {
+                return lo + b as f32 / scale;
+            }
+        }
+        hi
+    };
+    (Stats { p01: at(0.01), mean, p99: at(0.99) }, cnt)
+}
+
+fn stats(v: &[f32]) -> Stats {
+    stats_masked(v, None).0
 }
 
 fn lum(c: [f32; 3]) -> f32 {
@@ -73,15 +131,35 @@ fn lum(c: [f32; 3]) -> f32 {
 /// average difference across any ordinary column or row border inside the tile. A seamless texture
 /// scores 1.0 or less (its wrap border is just another border); a visible seam scores far above 1.
 fn seam_score(f: &[f32], n: usize) -> f32 {
-    let mut col = vec![0.0f64; n]; // col[i]: mean |f(i) - f(i+1)| down the whole border after column i
-    let mut row = vec![0.0f64; n];
-    for j in 0..n {
-        for i in 0..n {
-            let x = f[j * n + i];
-            col[i] += (x - f[j * n + (i + 1) % n]).abs() as f64;
-            row[j] += (x - f[((j + 1) % n) * n + i]).abs() as f64;
-        }
-    }
+    // col[i]: total |f(i) - f(i+1)| down the whole border after column i; row[j] likewise across rows.
+    let (col, row) = crate::par::reduce(
+        n,
+        (n / 32).max(8),
+        |j0, j1| {
+            let mut col = vec![0.0f64; n];
+            let mut row = vec![0.0f64; n];
+            for j in j0..j1 {
+                let r = &f[j * n..(j + 1) * n];
+                let below = &f[((j + 1) % n) * n..((j + 1) % n + 1) * n];
+                let mut rs = 0.0f64;
+                for i in 0..n {
+                    col[i] += (r[i] - r[(i + 1) % n]).abs() as f64;
+                    rs += (r[i] - below[i]).abs() as f64;
+                }
+                row[j] = rs;
+            }
+            (col, row)
+        },
+        |p, q| {
+            if p.0.is_empty() {
+                return q;
+            }
+            let col = p.0.iter().zip(&q.0).map(|(a, b)| a + b).collect();
+            let row = p.1.iter().zip(&q.1).map(|(a, b)| a + b).collect();
+            (col, row)
+        },
+        (Vec::new(), Vec::new()),
+    );
     let score = |b: &[f64]| -> f32 {
         let wrap = b[n - 1];
         let worst_inner = b[..n - 1].iter().cloned().fold(0.0f64, f64::max);
@@ -101,39 +179,50 @@ fn seam_score(f: &[f32], n: usize) -> f32 {
 pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
     let mut diags = Vec::new();
     let nn = n * n;
-    let lums: Vec<f32> = m.color.iter().map(|&c| lum(c)).collect();
-    let albedo_l = stats(lums.clone());
-    let sats_all: Vec<f32> = m
-        .color
-        .iter()
-        .map(|c| {
-            let mx = c[0].max(c[1]).max(c[2]);
-            let mn = c[0].min(c[1]).min(c[2]);
-            if mx < 1e-4 {
-                0.0
-            } else {
-                (mx - mn) / mx
-            }
-        })
-        .collect();
-    let sat_p99 = stats(sats_all.clone()).p99;
-    let rough = stats(m.rough.to_vec());
-    let metal_mean = m.metal.iter().sum::<f32>() / nn as f32;
-    let metal_partial = m.metal.iter().filter(|&&x| x > 0.1 && x < 0.9).count() as f32 / nn as f32;
-    let hs = stats(m.height.to_vec());
+    let lums: Vec<f32> = crate::par::map(nn, |k| lum(m.color[k]));
+    let albedo_l = stats(&lums);
+    let sats_all: Vec<f32> = crate::par::map(nn, |k| {
+        let c = m.color[k];
+        let mx = c[0].max(c[1]).max(c[2]);
+        let mn = c[0].min(c[1]).min(c[2]);
+        if mx < 1e-4 {
+            0.0
+        } else {
+            (mx - mn) / mx
+        }
+    });
+    let sat_p99 = stats(&sats_all).p99;
+    let rough = stats(&m.rough);
+    let (msum, mpart) = crate::par::reduce(
+        nn,
+        65536,
+        |a, b| m.metal[a..b].iter().fold((0.0f64, 0usize), |(s, c), &x| (s + x as f64, c + usize::from(x > 0.1 && x < 0.9))),
+        |p, q| (p.0 + q.0, p.1 + q.1),
+        (0.0, 0),
+    );
+    let metal_mean = (msum / nn as f64) as f32;
+    let metal_partial = mpart as f32 / nn as f32;
+    let hs = stats(&m.height);
     let height_range = hs.p99 - hs.p01;
 
     // Non-metal albedo should sit roughly in sRGB 30..240: darker than charcoal or brighter than fresh
     // snow is not a real surface colour (lighting belongs to the renderer, not the texture).
-    let (mut nonmetal, mut ok) = (0usize, 0usize);
-    for k in 0..nn {
-        if m.metal[k] < 0.5 {
-            nonmetal += 1;
-            if (30.0..=240.0).contains(&lums[k]) {
-                ok += 1;
+    let (nonmetal, ok) = crate::par::reduce(
+        nn,
+        65536,
+        |a, b| {
+            let (mut nm, mut ok) = (0usize, 0usize);
+            for k in a..b {
+                if m.metal[k] < 0.5 {
+                    nm += 1;
+                    ok += usize::from((30.0..=240.0).contains(&lums[k]));
+                }
             }
-        }
-    }
+            (nm, ok)
+        },
+        |p, q| (p.0 + q.0, p.1 + q.1),
+        (0, 0),
+    );
     let valid_albedo = if nonmetal == 0 { 1.0 } else { ok as f32 / nonmetal as f32 };
     let bad = 1.0 - valid_albedo;
     if bad > 0.10 {
@@ -168,16 +257,16 @@ pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
     } else if let Some(&(_, (rlo, rhi), (llo, lhi), metal, smax)) = KINDS.iter().find(|k| k.0 == m.kind) {
         // Only judge the pixels that are still mostly the base kind (layers such as moss or rust on
         // top are their own kinds).
-        let base: Vec<usize> = (0..nn).filter(|&k| m.base_share.as_ref().map_or(1.0, |b| b[k]) >= 0.5).collect();
-        let share = base.len() as f32 / nn as f32;
+        let keep = m.base_share.as_deref().map(|v| v.as_slice());
+        let (rs, cnt) = stats_masked(&m.rough, keep);
+        let share = cnt as f32 / nn as f32;
         if share < 0.05 {
             diags.push(Diag { sev: Severity::Note, code: "kind_hidden", msg: format!("layers cover {:.0}% of the {}, so its range checks were skipped", (1.0 - share) * 100.0, m.kind) });
         } else {
-            let cnt = base.len() as f32;
-            let r = base.iter().map(|&k| m.rough[k]).sum::<f32>() / cnt;
-            let l = base.iter().map(|&k| lums[k]).sum::<f32>() / cnt;
-            let mm = base.iter().map(|&k| m.metal[k]).sum::<f32>() / cnt;
-            let sp = stats(base.iter().map(|&k| sats_all[k]).collect()).p99;
+            let r = rs.mean;
+            let l = stats_masked(&lums, keep).0.mean;
+            let mm = stats_masked(&m.metal, keep).0.mean;
+            let sp = stats_masked(&sats_all, keep).0.p99;
             let scope = if share < 0.999 { format!(" (checked on the {:.0}% not covered by layers)", share * 100.0) } else { String::new() };
             if r < rlo || r > rhi {
                 diags.push(Diag { sev: Severity::Warn, code: "kind_rough", msg: format!("{} usually has roughness {rlo:.2}..{rhi:.2}; this averages {r:.2}{scope}", m.kind) });

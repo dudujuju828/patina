@@ -3,21 +3,33 @@
 
 use std::io::Write;
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut table = [0u32; 256];
-    for (i, t) in table.iter_mut().enumerate() {
-        let mut c = i as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+fn crc_table() -> &'static [u32; 256] {
+    static T: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut table = [0u32; 256];
+        for (i, t) in table.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+            *t = c;
         }
-        *t = c;
-    }
+        table
+    })
+}
+
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let table = crc_table();
     let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        c = table[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    for data in parts {
+        for &b in data.iter() {
+            c = table[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+        }
     }
     c ^ 0xFFFF_FFFF
 }
+
+const MOD: u32 = 65521;
 
 fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
@@ -26,10 +38,21 @@ fn adler32(data: &[u8]) -> u32 {
             a += x as u32;
             b += a;
         }
-        a %= 65521;
-        b %= 65521;
+        a %= MOD;
+        b %= MOD;
     }
     (b << 16) | a
+}
+
+/// Adler-32 of A followed by B, from adler(A), adler(B) and B's length (as zlib's adler32_combine).
+fn adler32_combine(a1: u32, a2: u32, len2: usize) -> u32 {
+    let rem = (len2 % MOD as usize) as u64;
+    let (s1a, s2a) = ((a1 & 0xFFFF) as u64, (a1 >> 16) as u64);
+    let (s1b, s2b) = ((a2 & 0xFFFF) as u64, (a2 >> 16) as u64);
+    let m = MOD as u64;
+    let s1 = (s1a + s1b + m - 1) % m;
+    let s2 = (s2a + s2b + rem * s1a % m + m - rem) % m;
+    ((s2 << 16) | s1) as u32
 }
 
 struct Bits {
@@ -78,10 +101,12 @@ const LEN_EXTRA: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3,
 const DIST_BASE: [u32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
 const DIST_EXTRA: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
-/// DEFLATE with one fixed-Huffman block and a hash-chain LZ77 matcher (window 32 KB).
-fn deflate(data: &[u8]) -> Vec<u8> {
-    let mut b = Bits { out: Vec::with_capacity(data.len() / 3), acc: 0, n: 0 };
-    b.put(1, 1); // final block
+/// One piece of a DEFLATE stream: a non-final fixed-Huffman block with LZ77 matches inside the piece,
+/// ended by an empty stored block so the piece finishes on a byte boundary. Pieces made this way can be
+/// compressed on different threads and simply concatenated (the same trick pigz uses).
+fn deflate_piece(data: &[u8]) -> Vec<u8> {
+    let mut b = Bits { out: Vec::with_capacity(data.len() / 3 + 16), acc: 0, n: 0 };
+    b.put(0, 1); // not the final block
     b.put(1, 2); // fixed Huffman
     const HBITS: u32 = 15;
     let mut head = vec![u32::MAX; 1 << HBITS];
@@ -142,49 +167,97 @@ fn deflate(data: &[u8]) -> Vec<u8> {
         }
     }
     lit(&mut b, 256);
-    b.finish()
+    b.put(0, 1); // empty stored block: not final,
+    b.put(0, 2); // type 0,
+    let mut out = b.finish(); // padded to a byte,
+    out.extend_from_slice(&[0, 0, 0xFF, 0xFF]); // length 0
+    out
+}
+
+/// Uncompressed DEFLATE piece (stored blocks): for when writing speed matters more than file size.
+fn store_piece(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + data.len() / 65535 * 5 + 5);
+    for c in data.chunks(65535) {
+        out.push(0); // not final, stored (the 3 header bits, then padding to the byte)
+        out.extend_from_slice(&(c.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+        out.extend_from_slice(c);
+    }
+    out
 }
 
 /// Write a PNG. `channels` is 1 (grey) or 3 (RGB); `samples` holds 0..1 values, row by row.
-pub fn write(path: &std::path::Path, w: usize, h: usize, channels: usize, bits16: bool, samples: &[f32]) -> std::io::Result<()> {
+/// `compress`: false writes stored (uncompressed) data, several times faster but much larger.
+/// Filtering, compression and checksums all run in parallel; the image data is split across several
+/// IDAT chunks, one per compressed piece, which every PNG reader accepts.
+pub fn write(path: &std::path::Path, w: usize, h: usize, channels: usize, bits16: bool, samples: &[f32], compress: bool) -> std::io::Result<()> {
     let bpp = channels * if bits16 { 2 } else { 1 };
-    let mut raw = Vec::with_capacity(h * (w * bpp + 1));
-    for y in 0..h {
+    let stride = w * bpp + 1;
+    let mut raw = vec![0u8; h * stride];
+    crate::par::rows(&mut raw, stride, |y, row| {
         // PNG "sub" filter: store each byte minus the one a pixel to the left. Smooth images compress far better.
-        raw.push(1u8);
-        let start = raw.len();
-        for x in 0..w * channels {
-            let v = samples[y * w * channels + x].clamp(0.0, 1.0);
+        row[0] = 1;
+        let src = &samples[y * w * channels..(y + 1) * w * channels];
+        for (x, &v) in src.iter().enumerate() {
+            let v = v.clamp(0.0, 1.0);
             if bits16 {
                 let q = (v * 65535.0 + 0.5) as u16;
-                raw.extend_from_slice(&q.to_be_bytes());
+                row[1 + 2 * x..3 + 2 * x].copy_from_slice(&q.to_be_bytes());
             } else {
-                raw.push((v * 255.0 + 0.5) as u8);
+                row[1 + x] = (v * 255.0 + 0.5) as u8;
             }
         }
         for k in (bpp..w * bpp).rev() {
-            raw[start + k] = raw[start + k].wrapping_sub(raw[start + k - bpp]);
+            row[1 + k] = row[1 + k].wrapping_sub(row[1 + k - bpp]);
         }
+    });
+    let piece = (raw.len() / (crate::par::threads() * 2)).max(1 << 16);
+    let pieces: Vec<&[u8]> = raw.chunks(piece).collect();
+    // Each piece: (compressed bytes, adler32 of its raw bytes).
+    let done: std::sync::Mutex<Vec<(usize, Vec<u8>, u32)>> = std::sync::Mutex::new(Vec::new());
+    crate::par::for_range(pieces.len(), 1, &|a, b| {
+        for i in a..b {
+            let z = if compress { deflate_piece(pieces[i]) } else { store_piece(pieces[i]) };
+            let ad = adler32(pieces[i]);
+            done.lock().unwrap().push((i, z, ad));
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|d| d.0);
+    let mut adler = 1u32;
+    for (i, _, ad) in &done {
+        adler = adler32_combine(adler, *ad, pieces[*i].len());
     }
-    let mut z = vec![0x78, 0x01];
-    z.extend(deflate(&raw));
-    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+    // IDAT chunks: zlib header + piece 0, the other pieces, then the final empty block + Adler-32.
+    let mut chunks: Vec<Vec<u8>> = done.into_iter().map(|d| d.1).collect();
+    chunks[0].splice(0..0, [0x78u8, 0x01]);
+    let mut tail = {
+        let mut b = Bits { out: Vec::new(), acc: 0, n: 0 };
+        b.put(1, 1); // final block
+        b.put(1, 2); // fixed Huffman
+        lit(&mut b, 256); // empty
+        b.finish()
+    };
+    tail.extend_from_slice(&adler.to_be_bytes());
+    chunks.push(tail);
+    let crcs = crate::par::map(chunks.len(), |i| crc32(&[b"IDAT", &chunks[i]]));
 
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
     f.write_all(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])?;
-    let chunk = |f: &mut std::io::BufWriter<std::fs::File>, kind: &[u8], data: &[u8]| -> std::io::Result<()> {
+    let put = |f: &mut std::io::BufWriter<std::fs::File>, kind: &[u8], data: &[u8], crc: u32| -> std::io::Result<()> {
         f.write_all(&(data.len() as u32).to_be_bytes())?;
-        let mut c = kind.to_vec();
-        c.extend_from_slice(data);
-        f.write_all(&c)?;
-        f.write_all(&crc32(&c).to_be_bytes())
+        f.write_all(kind)?;
+        f.write_all(data)?;
+        f.write_all(&crc.to_be_bytes())
     };
     let mut ihdr = Vec::new();
     ihdr.extend_from_slice(&(w as u32).to_be_bytes());
     ihdr.extend_from_slice(&(h as u32).to_be_bytes());
     ihdr.extend_from_slice(&[if bits16 { 16 } else { 8 }, if channels == 3 { 2 } else { 0 }, 0, 0, 0]);
-    chunk(&mut f, b"IHDR", &ihdr)?;
-    chunk(&mut f, b"IDAT", &z)?;
-    chunk(&mut f, b"IEND", &[])?;
+    put(&mut f, b"IHDR", &ihdr, crc32(&[b"IHDR", &ihdr]))?;
+    for (c, crc) in chunks.iter().zip(crcs) {
+        put(&mut f, b"IDAT", c, crc)?;
+    }
+    put(&mut f, b"IEND", &[], crc32(&[b"IEND"]))?;
     f.flush()
 }

@@ -2,10 +2,11 @@
 //! colours (RGB images) and materials. Arithmetic broadcasts: number -> field -> colour.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::material::{parse_hex, ColorField, Field, Material};
 use crate::noise;
+use crate::par;
 use crate::parser::{Arg, Expr, Param, Stmt};
 
 #[derive(Clone)]
@@ -14,7 +15,7 @@ pub enum Value {
     Str(String),
     Field(Field),
     Color(ColorField),
-    Mat(Rc<Material>),
+    Mat(Arc<Material>),
 }
 
 impl Value {
@@ -40,13 +41,73 @@ pub struct LayerLog {
     pub coverage: f32,
 }
 
+/// Results of earlier built-in calls, keyed by what produced them (the call, its inputs' keys and the
+/// size). A resident process keeps it between runs, so editing one line of a script only recomputes the
+/// steps that line feeds.
+#[derive(Default)]
+pub struct Cache {
+    map: HashMap<u64, (Value, Option<(String, f32)>)>,
+    cells: HashMap<u64, Arc<noise::CellGrid>>,
+    bytes: usize,
+    pub hits: usize,
+    pub misses: usize,
+}
+
+#[allow(dead_code)] // used by the resident server
+impl Cache {
+    /// Drop everything if the cache holds more than `budget` bytes.
+    pub fn trim(&mut self, budget: usize) {
+        if self.bytes > budget {
+            self.map.clear();
+            self.cells.clear();
+            self.bytes = 0;
+        }
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn entries(&self) -> usize {
+        self.map.len()
+    }
+}
+
+fn value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Field(f) => f.len() * 4,
+        Value::Color(c) => c.len() * 12,
+        Value::Mat(m) => m.color.len() * 12 + (m.rough.len() + m.metal.len() + m.height.len()) * 4,
+        _ => 16,
+    }
+}
+
+/// Order-sensitive 64-bit key mixing.
+pub fn mix(a: u64, b: u64) -> u64 {
+    let mut h = (a ^ 0x9E37_79B9_7F4A_7C15).wrapping_add(b.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+
+pub fn hstr(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+fn key_num(x: f32) -> u64 {
+    mix(1, x.to_bits() as u64)
+}
+
+type Env = HashMap<String, (Value, u64)>;
+
 pub struct Ctx {
     pub n: usize,
-    pub globals: HashMap<String, Value>,
-    defs: HashMap<String, Rc<Def>>,
+    pub globals: Env,
+    pub cache: Cache,
+    defs: HashMap<String, Arc<Def>>,
     pub layers: Vec<LayerLog>,
     pub last: Option<String>,
     depth: usize,
+    /// Time spent in each built-in call: (name, line, milliseconds).
+    pub profile: Vec<(String, usize, f64)>,
 }
 
 /// Every built-in function and its parameters, in positional order. Drives argument checking,
@@ -110,9 +171,17 @@ type Kw = Vec<(String, Value)>;
 
 impl Ctx {
     pub fn new(n: usize, tile: f32) -> Self {
+        Self::with_cache(n, tile, Cache::default())
+    }
+
+    pub fn with_cache(n: usize, tile: f32, cache: Cache) -> Self {
         let mut globals = HashMap::new();
-        globals.insert("tile".to_string(), Value::Num(tile));
-        Ctx { n, globals, defs: HashMap::new(), layers: Vec::new(), last: None, depth: 0 }
+        globals.insert("tile".to_string(), (Value::Num(tile), key_num(tile)));
+        Ctx { n, globals, cache, defs: HashMap::new(), layers: Vec::new(), last: None, depth: 0, profile: Vec::new() }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.globals.get(name).map(|x| &x.0)
     }
 
     pub fn run(&mut self, stmts: &[Stmt], track_last: bool) -> Result<(), String> {
@@ -122,7 +191,7 @@ impl Ctx {
                     if BUILTINS.iter().any(|b| b.0 == name) {
                         return Err(format!("line {line}: '{name}' is a built-in function; pick another name"));
                     }
-                    self.defs.insert(name.clone(), Rc::new(Def { params: params.clone(), body: body.clone() }));
+                    self.defs.insert(name.clone(), Arc::new(Def { params: params.clone(), body: body.clone() }));
                 }
                 Stmt::Assign { name, expr } => {
                     let v = self.eval(expr, &HashMap::new())?;
@@ -136,10 +205,10 @@ impl Ctx {
         Ok(())
     }
 
-    fn eval(&mut self, e: &Expr, locals: &HashMap<String, Value>) -> Result<Value, String> {
+    fn eval(&mut self, e: &Expr, locals: &Env) -> Result<(Value, u64), String> {
         match e {
-            Expr::Num(n) => Ok(Value::Num(*n)),
-            Expr::Str(s) => Ok(Value::Str(s.clone())),
+            Expr::Num(n) => Ok((Value::Num(*n), key_num(*n))),
+            Expr::Str(s) => Ok((Value::Str(s.clone()), mix(2, hstr(s)))),
             Expr::Var(name, line) => {
                 if let Some(v) = locals.get(name).or_else(|| self.globals.get(name)) {
                     return Ok(v.clone());
@@ -155,30 +224,69 @@ impl Ctx {
             }
             Expr::Neg(x, line) => {
                 let v = self.eval(x, locals)?;
-                self.arith('-', Value::Num(0.0), v, *line)
+                self.arith_cached('-', (Value::Num(0.0), key_num(0.0)), v, *line)
             }
             Expr::Bin { op, l, r, line } => {
                 let a = self.eval(l, locals)?;
                 let b = self.eval(r, locals)?;
-                self.arith(*op, a, b, *line)
+                self.arith_cached(*op, a, b, *line)
             }
             Expr::Call { name, args, line } => {
                 let (pos, kw) = self.eval_args(args, locals)?;
                 if let Some(def) = self.defs.get(name).cloned() {
                     return self.call_def(name, &def, pos, kw, *line);
                 }
-                self.builtin(name, pos, kw).map_err(|m| {
-                    if m.starts_with("line ") {
-                        m
-                    } else {
-                        format!("line {line}: {name}(): {m}")
+                let mut key = mix(mix(3, hstr(name)), self.n as u64);
+                for (_, k) in &pos {
+                    key = mix(key, *k);
+                }
+                for (kname, (_, k)) in &kw {
+                    key = mix(mix(key, hstr(kname)), *k);
+                }
+                if let Some((v, log)) = self.cache.map.get(&key) {
+                    let v = v.clone();
+                    if let Some((kind, coverage)) = log {
+                        self.layers.push(LayerLog { kind: kind.clone(), coverage: *coverage });
                     }
-                })
+                    self.cache.hits += 1;
+                    self.profile.push((format!("{name} (cached)"), *line, 0.0));
+                    return Ok((v, key));
+                }
+                let t = std::time::Instant::now();
+                let layers_before = self.layers.len();
+                let pos: Vec<Value> = pos.into_iter().map(|x| x.0).collect();
+                let kw: Kw = kw.into_iter().map(|(k, v)| (k, v.0)).collect();
+                let r = self.builtin(name, pos, kw);
+                self.profile.push((name.clone(), *line, t.elapsed().as_secs_f64() * 1000.0));
+                let v = r.map_err(|m| if m.starts_with("line ") { m } else { format!("line {line}: {name}(): {m}") })?;
+                let log = self.layers.get(layers_before).map(|l| (l.kind.clone(), l.coverage));
+                self.cache.misses += 1;
+                self.cache.bytes += value_bytes(&v);
+                self.cache.map.insert(key, (v.clone(), log));
+                Ok((v, key))
             }
         }
     }
 
-    fn eval_args(&mut self, args: &[Arg], locals: &HashMap<String, Value>) -> Result<(Vec<Value>, Kw), String> {
+    fn arith_cached(&mut self, op: char, a: (Value, u64), b: (Value, u64), line: usize) -> Result<(Value, u64), String> {
+        let key = mix(mix(mix(4, op as u64), a.1), mix(b.1, self.n as u64));
+        if let (Value::Num(_), Value::Num(_)) = (&a.0, &b.0) {
+            return Ok((self.arith(op, a.0, b.0, line)?, key));
+        }
+        if let Some((v, _)) = self.cache.map.get(&key) {
+            self.cache.hits += 1;
+            return Ok((v.clone(), key));
+        }
+        let t = std::time::Instant::now();
+        let v = self.arith(op, a.0, b.0, line)?;
+        self.profile.push((format!("'{op}'"), line, t.elapsed().as_secs_f64() * 1000.0));
+        self.cache.misses += 1;
+        self.cache.bytes += value_bytes(&v);
+        self.cache.map.insert(key, (v.clone(), None));
+        Ok((v, key))
+    }
+
+    fn eval_args(&mut self, args: &[Arg], locals: &Env) -> Result<(Vec<(Value, u64)>, Vec<(String, (Value, u64))>), String> {
         let (mut pos, mut kw) = (Vec::new(), Vec::new());
         for a in args {
             let v = self.eval(&a.value, locals)?;
@@ -190,14 +298,14 @@ impl Ctx {
         Ok((pos, kw))
     }
 
-    fn call_def(&mut self, name: &str, def: &Def, pos: Vec<Value>, kw: Kw, line: usize) -> Result<Value, String> {
+    fn call_def(&mut self, name: &str, def: &Def, pos: Vec<(Value, u64)>, kw: Vec<(String, (Value, u64))>, line: usize) -> Result<(Value, u64), String> {
         if self.depth > 64 {
             return Err(format!("line {line}: recipes nested more than 64 deep (is '{name}' calling itself?)"));
         }
         if pos.len() > def.params.len() {
             return Err(format!("line {line}: {name}() takes {} arguments, got {}", def.params.len(), pos.len()));
         }
-        let mut locals = HashMap::new();
+        let mut locals: Env = HashMap::new();
         for (p, v) in def.params.iter().zip(pos) {
             locals.insert(p.name.clone(), v);
         }
@@ -229,7 +337,10 @@ impl Ctx {
 
     fn field(&self, v: &Value, what: &str) -> Result<Field, String> {
         match v {
-            Value::Num(x) => Ok(Rc::new(vec![*x; self.n * self.n])),
+            Value::Num(x) => {
+                let x = *x;
+                Ok(Arc::new(par::map(self.n * self.n, |_| x)))
+            }
             Value::Field(f) => Ok(f.clone()),
             other => Err(format!("'{what}' must be a number or a field, got a {}", other.type_name())),
         }
@@ -237,11 +348,14 @@ impl Ctx {
 
     fn color(&self, v: &Value, what: &str) -> Result<ColorField, String> {
         match v {
-            Value::Num(x) => Ok(Rc::new(vec![[*x; 3]; self.n * self.n])),
-            Value::Field(f) => Ok(Rc::new(f.iter().map(|&x| [x; 3]).collect())),
+            Value::Num(x) => {
+                let x = *x;
+                Ok(Arc::new(par::map(self.n * self.n, |_| [x; 3])))
+            }
+            Value::Field(f) => Ok(Arc::new(par::map(f.len(), |k| [f[k]; 3]))),
             Value::Color(c) => Ok(c.clone()),
             Value::Str(s) => match parse_hex(s) {
-                Some(c) => Ok(Rc::new(vec![c; self.n * self.n])),
+                Some(c) => Ok(Arc::new(par::map(self.n * self.n, |_| c))),
                 None => Err(format!("'{what}': \"{s}\" is not a colour (use \"#rrggbb\" or \"#rgb\")")),
             },
             Value::Mat(_) => Err(format!("'{what}' must be a colour, got a material (use color_of(m))")),
@@ -271,12 +385,27 @@ impl Ctx {
         if colorish(&a) || colorish(&b) {
             let ca = self.color(&a, "left side").map_err(|m| format!("line {line}: {m}"))?;
             let cb = self.color(&b, "right side").map_err(|m| format!("line {line}: {m}"))?;
-            let out = ca.iter().zip(cb.iter()).map(|(p, q)| [f(p[0], q[0]), f(p[1], q[1]), f(p[2], q[2])]).collect();
-            return Ok(Value::Color(Rc::new(out)));
+            let out = par::map(ca.len(), |k| {
+                let (p, q) = (ca[k], cb[k]);
+                [f(p[0], q[0]), f(p[1], q[1]), f(p[2], q[2])]
+            });
+            return Ok(Value::Color(Arc::new(out)));
+        }
+        // A number on one side: map the field directly instead of spreading the number into an image.
+        match (&a, &b) {
+            (Value::Field(fa), Value::Num(y)) => {
+                let y = *y;
+                return Ok(Value::Field(Arc::new(par::map(fa.len(), |k| f(fa[k], y)))));
+            }
+            (Value::Num(x), Value::Field(fb)) => {
+                let x = *x;
+                return Ok(Value::Field(Arc::new(par::map(fb.len(), |k| f(x, fb[k])))));
+            }
+            _ => {}
         }
         let fa = self.field(&a, "left side").map_err(|m| format!("line {line}: {m}"))?;
         let fb = self.field(&b, "right side").map_err(|m| format!("line {line}: {m}"))?;
-        Ok(Value::Field(Rc::new(fa.iter().zip(fb.iter()).map(|(x, y)| f(*x, *y)).collect())))
+        Ok(Value::Field(Arc::new(par::map(fa.len(), |k| f(fa[k], fb[k])))))
     }
 
     // ---------- built-ins ----------
@@ -308,55 +437,67 @@ impl Ctx {
             }
         };
         let need = |i: usize| -> Result<&Value, String> { a[i].as_ref().ok_or_else(|| format!("needs '{}'", params[i])) };
-        let freq = |scale: f32, s: f32| -> i32 { ((scale * s).round() as i32).max(1) };
+        let freq = |scale: f32, s: f32| -> i32 { ((scale * s).round().clamp(1.0, 4096.0)) as i32 };
         let fieldv = |me: &Ctx, i: usize, d: f32| -> Result<Field, String> {
             match &a[i] {
-                None => Ok(Rc::new(vec![d; n * n])),
+                None => Ok(Arc::new(par::map(n * n, |_| d))),
                 Some(v) => me.field(v, params[i]),
             }
         };
-        let map1 = |f: &Field, g: &dyn Fn(f32) -> f32| -> Value { Value::Field(Rc::new(f.iter().map(|&x| g(x)).collect())) };
+        let map1 = |f: &Field, g: &(dyn Fn(f32) -> f32 + Sync)| -> Value { Value::Field(Arc::new(par::map(f.len(), |k| g(f[k])))) };
 
         let v = match name {
             "noise" | "ridged" => {
                 let (scale, oct, seed, gain) = (num(0, 4.0)?, num(1, 1.0)?.max(1.0) as u32, num(2, 0.0)? as u32, num(3, 0.5)?);
                 let (fx, fy) = (freq(scale, num(4, 1.0)?), freq(scale, num(5, 1.0)?));
                 let ridged = name == "ridged";
-                let mut f = noise::par_fill(n, |u, v| noise::fbm(u, v, fx, fy, oct.min(12), gain, seed, ridged));
+                let mut f = noise::fbm_field(n, fx, fy, oct.min(12), gain, seed, ridged);
                 noise::normalize(&mut f);
-                Value::Field(Rc::new(f))
+                Value::Field(Arc::new(f))
             }
             "cells" | "voronoi" | "cracks" => {
                 let width = if name == "cracks" { num(1, 0.06)? } else { 0.0 };
                 let o = usize::from(name == "cracks");
                 let (scale, seed, jitter) = (num(0, 4.0)?, num(1 + o, 0.0)? as u32, num(2 + o, 1.0)?.clamp(0.0, 1.0));
                 let (fx, fy) = (freq(scale, num(3 + o, 1.0)?), freq(scale, num(4 + o, 1.0)?));
-                let kind = name.to_string();
-                let mut f = noise::par_fill(n, |u, v| {
-                    let h = noise::cells(u, v, fx, fy, jitter, seed);
-                    match kind.as_str() {
-                        "cells" => noise::rand01(h.id),
-                        "voronoi" => h.f1,
-                        _ => {
-                            let e = h.f2 - h.f1;
-                            let t = (e / width.max(1e-4)).clamp(0.0, 1.0);
-                            1.0 - t * t * (3.0 - 2.0 * t)
-                        }
+                if fx as usize * fy as usize > 4_000_000 {
+                    return Err(format!("{fx}x{fy} cells is too many (at most 4 million); lower the scale"));
+                }
+                // cells(), voronoi() and cracks() with the same scale, seed and jitter share one grid.
+                let gkey = mix(mix(mix(5, n as u64), mix(fx as u64, fy as u64)), mix(jitter.to_bits() as u64, seed as u64));
+                let grid = match self.cache.cells.get(&gkey) {
+                    Some(g) => g.clone(),
+                    None => {
+                        let g = Arc::new(noise::cell_grid(n, fx, fy, jitter, seed));
+                        self.cache.bytes += n * n * 12;
+                        self.cache.cells.insert(gkey, g.clone());
+                        g
                     }
-                });
-                if kind != "cracks" {
+                };
+                let mut f = match name {
+                    "cells" => grid.tone.clone(),
+                    "voronoi" => grid.f1.clone(),
+                    _ => {
+                        let w = width.max(1e-4);
+                        par::map(n * n, |k| {
+                            let t = ((grid.f2[k] - grid.f1[k]) / w).clamp(0.0, 1.0);
+                            1.0 - t * t * (3.0 - 2.0 * t)
+                        })
+                    }
+                };
+                if name != "cracks" {
                     noise::normalize(&mut f);
                 }
-                Value::Field(Rc::new(f))
+                Value::Field(Arc::new(f))
             }
             "stripes" => {
                 let fr = num(0, 8.0)?.round().max(1.0) as i32;
                 let along_y = dir_y(&a[1], "x")?;
-                Value::Field(Rc::new(noise::par_fill(n, |u, v| noise::stripes(u, v, fr, along_y))))
+                Value::Field(Arc::new(noise::par_fill(n, |u, v| noise::stripes(u, v, fr, along_y))))
             }
             "gradient" => {
                 let along_y = dir_y(&a[0], "y")?;
-                Value::Field(Rc::new(noise::par_fill(n, |u, v| if along_y { v } else { u })))
+                Value::Field(Arc::new(noise::par_fill(n, |u, v| if along_y { v } else { u })))
             }
             "invert" => map1(&self.field(need(0)?, "f")?, &|x| 1.0 - x),
             "remap" => {
@@ -389,38 +530,32 @@ impl Ctx {
             }
             "blur" => {
                 let r = ((num(1, 0.01)? * n as f32).round() as usize).max(1);
-                Value::Field(Rc::new(noise::blur(&self.field(need(0)?, "f")?, n, r)))
+                Value::Field(Arc::new(noise::blur(&self.field(need(0)?, "f")?, n, r)))
             }
             "cavity" | "peaks" => {
                 let f = self.field(need(0)?, "f")?;
                 let r = ((num(1, 0.03)? * n as f32).round() as usize).max(1);
                 let b = noise::blur(&f, n, r);
                 let sign = if name == "cavity" { 1.0 } else { -1.0 };
-                let mut d: Vec<f32> = b.iter().zip(f.iter()).map(|(m, x)| (sign * (m - x)).max(0.0)).collect();
-                let hi = d.iter().cloned().fold(0.0f32, f32::max).max(1e-6);
-                d.iter_mut().for_each(|x| *x = (*x / hi).sqrt());
-                Value::Field(Rc::new(d))
+                let d = par::map(n * n, |k| (sign * (b[k] - f[k])).max(0.0));
+                let hi = par::reduce(d.len(), 65536, |s, e| d[s..e].iter().cloned().fold(0.0f32, f32::max), f32::max, 0.0).max(1e-6);
+                Value::Field(Arc::new(par::map(n * n, |k| (d[k] / hi).sqrt())))
             }
             "warp" => {
                 let f = self.field(need(0)?, "f")?;
                 let by = self.field(need(1)?, "by")?;
                 let amt = num(2, 0.05)?;
-                let inv = 1.0 / n as f32;
-                let mut out = vec![0.0; n * n];
-                for j in 0..n {
-                    for i in 0..n {
-                        let (u, v) = ((i as f32 + 0.5) * inv, (j as f32 + 0.5) * inv);
-                        let ox = noise::sample(&by, n, u, v) - 0.5;
-                        let oy = noise::sample(&by, n, u + 0.37, v + 0.61) - 0.5;
-                        out[j * n + i] = noise::sample(&f, n, u + amt * ox, v + amt * oy);
-                    }
-                }
-                Value::Field(Rc::new(out))
+                let out = noise::par_fill(n, |u, v| {
+                    let ox = noise::sample(&by, n, u, v) - 0.5;
+                    let oy = noise::sample(&by, n, u + 0.37, v + 0.61) - 0.5;
+                    noise::sample(&f, n, u + amt * ox, v + amt * oy)
+                });
+                Value::Field(Arc::new(out))
             }
             "max" | "min" => {
                 let (x, y) = (self.field(need(0)?, "a")?, self.field(need(1)?, "b")?);
                 let mx = name == "max";
-                Value::Field(Rc::new(x.iter().zip(y.iter()).map(|(p, q)| if mx { p.max(*q) } else { p.min(*q) }).collect()))
+                Value::Field(Arc::new(par::map(n * n, |k| if mx { x[k].max(y[k]) } else { x[k].min(y[k]) })))
             }
             "mix" => {
                 let (x, y) = (need(0)?.clone(), need(1)?.clone());
@@ -429,17 +564,15 @@ impl Ctx {
                     (Value::Mat(_), Value::Mat(_)) => return self.builtin("layer", vec![x, y, Value::Field(t)], vec![]),
                     (Value::Color(_) | Value::Str(_), _) | (_, Value::Color(_) | Value::Str(_)) => {
                         let (ca, cb) = (self.color(&x, "a")?, self.color(&y, "b")?);
-                        let out = (0..n * n)
-                            .map(|k| {
-                                let s = t[k];
-                                [ca[k][0] + (cb[k][0] - ca[k][0]) * s, ca[k][1] + (cb[k][1] - ca[k][1]) * s, ca[k][2] + (cb[k][2] - ca[k][2]) * s]
-                            })
-                            .collect();
-                        Value::Color(Rc::new(out))
+                        let out = par::map(n * n, |k| {
+                            let s = t[k];
+                            [ca[k][0] + (cb[k][0] - ca[k][0]) * s, ca[k][1] + (cb[k][1] - ca[k][1]) * s, ca[k][2] + (cb[k][2] - ca[k][2]) * s]
+                        });
+                        Value::Color(Arc::new(out))
                     }
                     _ => {
                         let (fa, fb) = (self.field(&x, "a")?, self.field(&y, "b")?);
-                        Value::Field(Rc::new((0..n * n).map(|k| fa[k] + (fb[k] - fa[k]) * t[k]).collect()))
+                        Value::Field(Arc::new(par::map(n * n, |k| fa[k] + (fb[k] - fa[k]) * t[k])))
                     }
                 }
             }
@@ -459,19 +592,19 @@ impl Ctx {
                     return Err("needs a field and at least two colours, e.g. ramp(f, \"#202020\", \"#e0e0e0\")".into());
                 }
                 let segs = (stops.len() - 1) as f32;
-                let out = f
-                    .iter()
-                    .map(|&x| {
-                        let t = x.clamp(0.0, 1.0) * segs;
-                        let k = (t.floor() as usize).min(stops.len() - 2);
-                        let s = t - k as f32;
-                        let (p, q) = (stops[k], stops[k + 1]);
-                        [p[0] + (q[0] - p[0]) * s, p[1] + (q[1] - p[1]) * s, p[2] + (q[2] - p[2]) * s]
-                    })
-                    .collect();
-                Value::Color(Rc::new(out))
+                let out = par::map(f.len(), |i| {
+                    let t = f[i].clamp(0.0, 1.0) * segs;
+                    let k = (t.floor() as usize).min(stops.len() - 2);
+                    let s = t - k as f32;
+                    let (p, q) = (stops[k], stops[k + 1]);
+                    [p[0] + (q[0] - p[0]) * s, p[1] + (q[1] - p[1]) * s, p[2] + (q[2] - p[2]) * s]
+                });
+                Value::Color(Arc::new(out))
             }
-            "rgb" => Value::Color(Rc::new(vec![[num(0, 0.5)?, num(1, 0.5)?, num(2, 0.5)?]; n * n])),
+            "rgb" => {
+                let c = [num(0, 0.5)?, num(1, 0.5)?, num(2, 0.5)?];
+                Value::Color(Arc::new(par::map(n * n, |_| c)))
+            }
             "material" => {
                 let color = match &a[0] {
                     None => self.color(&Value::Str("#808080".into()), "color")?,
@@ -482,7 +615,7 @@ impl Ctx {
                     Some(Value::Str(s)) => s.clone(),
                     Some(v) => return Err(format!("'kind' must be a string like \"stone\", got a {}", v.type_name())),
                 };
-                Value::Mat(Rc::new(Material {
+                Value::Mat(Arc::new(Material {
                     color,
                     rough: fieldv(self, 1, 0.5)?,
                     metal: fieldv(self, 2, 0.0)?,
@@ -497,40 +630,37 @@ impl Ctx {
                 let top = mat(need(1)?, "top")?;
                 let m = fieldv(self, 2, 1.0)?;
                 let lerp = |x: f32, y: f32, t: f32| x + (y - x) * t.clamp(0.0, 1.0);
-                let color = (0..n * n)
-                    .map(|k| {
-                        let (p, q, t) = (base.color[k], top.color[k], m[k]);
-                        [lerp(p[0], q[0], t), lerp(p[1], q[1], t), lerp(p[2], q[2], t)]
-                    })
-                    .collect();
-                let mixf = |x: &Field, y: &Field| -> Field { Rc::new((0..n * n).map(|k| lerp(x[k], y[k], m[k])).collect()) };
-                let coverage = m.iter().map(|x| x.clamp(0.0, 1.0)).sum::<f32>() / (n * n) as f32;
+                let color = par::map(n * n, |k| {
+                    let (p, q, t) = (base.color[k], top.color[k], m[k]);
+                    [lerp(p[0], q[0], t), lerp(p[1], q[1], t), lerp(p[2], q[2], t)]
+                });
+                let mixf = |x: &Field, y: &Field| -> Field { Arc::new(par::map(n * n, |k| lerp(x[k], y[k], m[k]))) };
+                let coverage = (par::reduce(n * n, 65536, |s, e| m[s..e].iter().map(|x| x.clamp(0.0, 1.0) as f64).sum::<f64>(), |a, b| a + b, 0.0) / (n * n) as f64) as f32;
                 let kind = if top.kind.is_empty() { "layer".to_string() } else { top.kind.clone() };
                 self.layers.push(LayerLog { kind, coverage });
                 // How much of each pixel is still the base kind, so range checks skip the layered parts.
-                let base_share = (0..n * n).map(|k| base.base_share.as_ref().map_or(1.0, |b| b[k]) * (1.0 - m[k].clamp(0.0, 1.0))).collect();
-                Value::Mat(Rc::new(Material {
-                    color: Rc::new(color),
+                let bs = base.base_share.clone();
+                let base_share = par::map(n * n, |k| bs.as_ref().map_or(1.0, |b| b[k]) * (1.0 - m[k].clamp(0.0, 1.0)));
+                Value::Mat(Arc::new(Material {
+                    color: Arc::new(color),
                     rough: mixf(&base.rough, &top.rough),
                     metal: mixf(&base.metal, &top.metal),
                     height: mixf(&base.height, &top.height),
                     normal_strength: lerp(base.normal_strength, top.normal_strength, coverage),
                     kind: base.kind.clone(),
-                    base_share: Some(Rc::new(base_share)),
+                    base_share: Some(Arc::new(base_share)),
                 }))
             }
             "wet" => {
                 let m = mat(need(0)?, "m")?;
                 let w = fieldv(self, 1, 0.5)?;
-                let color = (0..n * n)
-                    .map(|k| {
-                        let d = 1.0 - 0.35 * w[k].clamp(0.0, 1.0);
-                        let c = m.color[k];
-                        [c[0] * d, c[1] * d, c[2] * d]
-                    })
-                    .collect();
-                let rough = (0..n * n).map(|k| m.rough[k] * (1.0 - 0.6 * w[k].clamp(0.0, 1.0))).collect();
-                Value::Mat(Rc::new(Material { color: Rc::new(color), rough: Rc::new(rough), ..(*m).clone() }))
+                let color = par::map(n * n, |k| {
+                    let d = 1.0 - 0.35 * w[k].clamp(0.0, 1.0);
+                    let c = m.color[k];
+                    [c[0] * d, c[1] * d, c[2] * d]
+                });
+                let rough = par::map(n * n, |k| m.rough[k] * (1.0 - 0.6 * w[k].clamp(0.0, 1.0)));
+                Value::Mat(Arc::new(Material { color: Arc::new(color), rough: Arc::new(rough), ..(*m).clone() }))
             }
             "color_of" => Value::Color(mat(need(0)?, "m")?.color.clone()),
             "rough_of" => Value::Field(mat(need(0)?, "m")?.rough.clone()),
@@ -542,7 +672,7 @@ impl Ctx {
     }
 }
 
-fn mat(v: &Value, what: &str) -> Result<Rc<Material>, String> {
+fn mat(v: &Value, what: &str) -> Result<Arc<Material>, String> {
     match v {
         Value::Mat(m) => Ok(m.clone()),
         other => Err(format!("'{what}' must be a material, got a {} (make one with material(...) or a recipe like stone())", other.type_name())),

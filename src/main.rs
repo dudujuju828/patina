@@ -4,6 +4,7 @@ mod eval;
 mod lexer;
 mod material;
 mod noise;
+mod par;
 mod parser;
 mod png;
 mod render;
@@ -11,7 +12,7 @@ mod report;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use eval::{Ctx, Value};
@@ -42,12 +43,14 @@ struct Opts {
     json: bool,
     strict: bool,
     preview: bool,
+    profile: bool,
+    compress: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".into());
-    let mut o = Opts { cmd, file: None, out: PathBuf::from("out"), size: 512, tile: 1.0, json: false, strict: true, preview: true };
+    let mut o = Opts { cmd, file: None, out: PathBuf::from("out"), size: 512, tile: 1.0, json: false, strict: true, preview: true, profile: false, compress: true };
     while let Some(a) = args.next() {
         match a.as_str() {
             "--out" | "-o" => o.out = PathBuf::from(args.next().ok_or("--out needs a folder")?),
@@ -62,6 +65,8 @@ fn parse_args() -> Result<Opts, String> {
             "--no-strict" => o.strict = false,
             "--strict" => o.strict = true,
             "--no-preview" => o.preview = false,
+            "--profile" => o.profile = true,
+            "--fast" => o.compress = false,
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             s => o.file = Some(s.to_string()),
         }
@@ -82,7 +87,7 @@ fn read_source(file: &Option<String>) -> Result<String, String> {
 }
 
 struct Evaluated {
-    mat: Rc<Material>,
+    mat: Arc<Material>,
     name: String,
     ctx: Ctx,
     parse_ms: f64,
@@ -102,15 +107,15 @@ fn evaluate(src: &str, size: usize, tile: f32) -> Result<Evaluated, String> {
     ctx.run(&prog, true)?;
     let name = if ctx.globals.contains_key("out") { "out".to_string() } else { ctx.last.clone().ok_or("the script assigns nothing; end with `out = some_material`")? };
     let mut notes = Vec::new();
-    let mat = match ctx.globals.get(&name).cloned() {
+    let mat = match ctx.get(&name).cloned() {
         Some(Value::Mat(m)) => m,
         Some(Value::Color(c)) => {
             notes.push(format!("'{name}' is a colour, so it was wrapped as material(color={name}) with default roughness 0.5"));
-            Rc::new(Material { color: c, rough: Rc::new(vec![0.5; size * size]), metal: Rc::new(vec![0.0; size * size]), height: Rc::new(vec![0.5; size * size]), normal_strength: 1.0, kind: String::new(), base_share: None })
+            Arc::new(Material { color: c, rough: Arc::new(vec![0.5; size * size]), metal: Arc::new(vec![0.0; size * size]), height: Arc::new(vec![0.5; size * size]), normal_strength: 1.0, kind: String::new(), base_share: None })
         }
         Some(Value::Field(f)) => {
             notes.push(format!("'{name}' is a field, so it was shown as a grey material (colour and height = {name})"));
-            Rc::new(Material { color: Rc::new(f.iter().map(|&x| [x; 3]).collect()), rough: Rc::new(vec![0.5; size * size]), metal: Rc::new(vec![0.0; size * size]), height: f, normal_strength: 1.0, kind: String::new(), base_share: None })
+            Arc::new(Material { color: Arc::new(f.iter().map(|&x| [x; 3]).collect()), rough: Arc::new(vec![0.5; size * size]), metal: Arc::new(vec![0.0; size * size]), height: f, normal_strength: 1.0, kind: String::new(), base_share: None })
         }
         Some(other) => return Err(format!("'{name}' is a {}, but the output must be a material", other.type_name())),
         None => return Err(format!("'{name}' was never assigned")),
@@ -118,28 +123,77 @@ fn evaluate(src: &str, size: usize, tile: f32) -> Result<Evaluated, String> {
     Ok(Evaluated { mat, name, ctx, parse_ms, eval_ms: t1.elapsed().as_secs_f64() * 1000.0, notes })
 }
 
-fn write_maps(m: &Material, n: usize, dir: &Path, preview: bool) -> Result<Vec<String>, String> {
+/// Fingerprint of the finished maps (colour, roughness, metal, height, quantised to 16 bits), so an agent
+/// can tell whether an edit changed the result at all. The same on every machine and thread count.
+fn output_hash(m: &Material) -> u64 {
+    let nn = m.rough.len();
+    let q = |x: f32| (x.clamp(0.0, 1.0) * 65535.0 + 0.5) as u64;
+    par::reduce(
+        nn,
+        16384,
+        |a, b| {
+            let mut h = eval::mix(a as u64, b as u64);
+            for k in a..b {
+                let c = m.color[k];
+                h = eval::mix(h, q(c[0]) | q(c[1]) << 16 | q(c[2]) << 32);
+                h = eval::mix(h, q(m.rough[k]) | q(m.metal[k]) << 16 | q(m.height[k]) << 32);
+            }
+            h
+        },
+        eval::mix,
+        0x5041_5449_4e41,
+    )
+}
+
+fn write_maps(m: &Material, n: usize, dir: &Path, preview: bool, compress: bool) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
-    let io = |e: std::io::Error| e.to_string();
+    let dbg = std::env::var("PATINA_TIMING").is_ok();
+    let t = Instant::now();
     let normals = material::normal_map(&m.height, n, m.normal_strength);
-    let color: Vec<f32> = m.color.iter().flat_map(|c| c.iter().copied()).collect();
-    png::write(&dir.join("albedo.png"), n, n, 3, false, &color).map_err(io)?;
-    png::write(&dir.join("roughness.png"), n, n, 1, false, &m.rough).map_err(io)?;
-    png::write(&dir.join("metallic.png"), n, n, 1, false, &m.metal).map_err(io)?;
-    png::write(&dir.join("height.png"), n, n, 1, true, &m.height).map_err(io)?;
-    let nm: Vec<f32> = normals.iter().flat_map(|v| [v[0] * 0.5 + 0.5, v[1] * 0.5 + 0.5, v[2] * 0.5 + 0.5]).collect();
-    png::write(&dir.join("normal.png"), n, n, 3, false, &nm).map_err(io)?;
-    let mut files = vec!["albedo.png", "roughness.png", "metallic.png", "height.png", "normal.png"];
-    if preview {
-        let (w, h, px) = render::preview(m, &normals, n);
-        png::write(&dir.join("preview.png"), w, h, 3, false, &px).map_err(io)?;
-        files.push("preview.png");
+    let color: Vec<f32> = par::map(n * n * 3, |k| m.color[k / 3][k % 3]);
+    let nm: Vec<f32> = par::map(n * n * 3, |k| normals[k / 3][k % 3] * 0.5 + 0.5);
+    if dbg {
+        eprintln!("  normals+pack {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
     }
-    Ok(files.into_iter().map(String::from).collect())
+    let t = Instant::now();
+    let sheet = if preview { Some(render::preview(m, &normals, n)) } else { None };
+    if dbg {
+        eprintln!("  preview {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let t = Instant::now();
+    // (file, width, height, channels, 16-bit, samples)
+    let mut jobs: Vec<(&str, usize, usize, usize, bool, &[f32])> = vec![
+        ("albedo.png", n, n, 3, false, &color),
+        ("roughness.png", n, n, 1, false, &m.rough),
+        ("metallic.png", n, n, 1, false, &m.metal),
+        ("height.png", n, n, 1, true, &m.height),
+        ("normal.png", n, n, 3, false, &nm),
+    ];
+    if let Some((w, h, px)) = &sheet {
+        jobs.push(("preview.png", *w, *h, 3, false, px));
+    }
+    // All files at once; each encoder also splits its own work across the pool.
+    let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = jobs
+            .iter()
+            .map(|&(name, w, h, ch, b16, px)| s.spawn(move || png::write(&dir.join(name), w, h, ch, b16, px, compress).map_err(|e| format!("{name}: {e}"))))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("writer panicked".into()))).collect()
+    });
+    for r in results {
+        r?;
+    }
+    if dbg {
+        eprintln!("  png files {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok(jobs.iter().map(|j| j.0.to_string()).collect())
 }
 
 fn run() -> Result<ExitCode, String> {
     let o = parse_args()?;
+    let t = Instant::now();
+    par::warm();
+    let warm_ms = t.elapsed().as_secs_f64() * 1000.0;
     match o.cmd.as_str() {
         "spec" => {
             print!("{SPEC}");
@@ -174,13 +228,14 @@ fn run() -> Result<ExitCode, String> {
             let mut write_ms = 0.0;
             if o.cmd == "eval" && !refused {
                 let t3 = Instant::now();
-                files = write_maps(&ev.mat, o.size, &o.out, o.preview)?;
+                files = write_maps(&ev.mat, o.size, &o.out, o.preview, o.compress)?;
                 write_ms = t3.elapsed().as_secs_f64() * 1000.0;
             }
             let status = if refused { "REFUSED" } else { "OK" };
+            let hash = format!("{:016x}", output_hash(&ev.mat));
             if o.json {
                 let extra = format!(
-                    "\"ok\":{},\"status\":\"{status}\",\"output\":\"{}\",\"size\":{},\"tile\":{},\"ms\":{{\"parse\":{:.2},\"eval\":{:.2},\"check\":{:.2},\"write\":{:.2}}},\"files\":[{}],\"notes\":[{}],",
+                    "\"ok\":{},\"status\":\"{status}\",\"hash\":\"{hash}\",\"output\":\"{}\",\"size\":{},\"tile\":{},\"ms\":{{\"parse\":{:.2},\"eval\":{:.2},\"check\":{:.2},\"write\":{:.2}}},\"files\":[{}],\"notes\":[{}],",
                     !refused,
                     ev.name,
                     o.size,
@@ -195,11 +250,22 @@ fn run() -> Result<ExitCode, String> {
                 println!("{}", rep.json(&extra));
             } else {
                 println!(
-                    "{status} [eval {:.1}ms, check {:.1}ms, write {:.1}ms] {}px, tile {}m, output '{}'",
+                    "{status} [eval {:.1}ms, check {:.1}ms, write {:.1}ms] {}px, tile {}m, output '{}', hash {hash}",
                     ev.eval_ms, check_ms, write_ms, o.size, o.tile, ev.name
                 );
                 for n in &ev.notes {
                     println!("NOTE {n}");
+                }
+                if o.profile {
+                    let mut p = ev.ctx.profile.clone();
+                    p.sort_by(|a, b| b.2.total_cmp(&a.2));
+                    let total: f64 = p.iter().map(|x| x.2).sum();
+                    let cached = p.iter().filter(|x| x.0.ends_with("(cached)")).count();
+                    println!("startup: {warm_ms:.2}ms starting {} threads; parse {:.2}ms", par::threads(), ev.parse_ms);
+                    println!("profile: {} built-in calls ({cached} from cache), {total:.1}ms inside them; slowest (recipe lines are inside the prelude):", p.len());
+                    for (name, line, ms) in p.iter().take(12) {
+                        println!("  {ms:7.2}ms  {name}() line {line}");
+                    }
                 }
                 print!("{}", rep.text());
                 if refused {
@@ -222,7 +288,7 @@ fn run() -> Result<ExitCode, String> {
                     let c = t.elapsed().as_secs_f64() * 1000.0;
                     let dir = std::env::temp_dir().join(format!("patina-bench-{}", std::process::id()));
                     let t = Instant::now();
-                    write_maps(&ev.mat, size, &dir, false)?;
+                    write_maps(&ev.mat, size, &dir, false, o.compress)?;
                     let w = t.elapsed().as_secs_f64() * 1000.0;
                     let _ = std::fs::remove_dir_all(&dir);
                     be = be.min(ev.parse_ms + ev.eval_ms);
@@ -286,6 +352,19 @@ mod tests {
         }
         let rep = check("out = material(color = gradient() | ramp(\"#404040\", \"#c0c0c0\"))");
         assert!(rep.seam > 3.0 && rep.has_errors());
+    }
+
+    #[test]
+    fn fast_noise_matches_reference() {
+        let n = 64;
+        let fast = noise::fbm_field(n, 5, 3, 4, 0.5, 9, true);
+        for j in (0..n).step_by(7) {
+            for i in (0..n).step_by(5) {
+                let (u, v) = ((i as f32 + 0.5) / n as f32, (j as f32 + 0.5) / n as f32);
+                let r = noise::fbm(u, v, 5, 3, 4, 0.5, 9, true);
+                assert!((fast[j * n + i] - r).abs() < 1e-5, "pixel {i},{j}: {} vs {r}", fast[j * n + i]);
+            }
+        }
     }
 
     #[test]

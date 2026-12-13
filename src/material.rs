@@ -1,10 +1,10 @@
 //! A material is four aligned images: colour (sRGB, 0..1), roughness, metalness and height. The normal
 //! map is derived from height, so it can never disagree with it.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
-pub type Field = Rc<Vec<f32>>;
-pub type ColorField = Rc<Vec<[f32; 3]>>;
+pub type Field = Arc<Vec<f32>>;
+pub type ColorField = Arc<Vec<[f32; 3]>>;
 
 #[derive(Clone)]
 pub struct Material {
@@ -26,22 +26,16 @@ pub const RELIEF: f32 = 0.02;
 /// Tangent-space normal map from height, OpenGL convention (green = up), wrapping at the edges.
 pub fn normal_map(height: &[f32], n: usize, strength: f32) -> Vec<[f32; 3]> {
     let k = strength * RELIEF * n as f32 * 0.5;
-    let mut out = vec![[0.0, 0.0, 1.0]; n * n];
-    for j in 0..n {
-        for i in 0..n {
-            let h = |di: isize, dj: isize| {
-                let ii = (i as isize + di).rem_euclid(n as isize) as usize;
-                let jj = (j as isize + dj).rem_euclid(n as isize) as usize;
-                height[jj * n + ii]
-            };
-            let dx = (h(1, 0) - h(-1, 0)) * k;
-            let dy_down = (h(0, 1) - h(0, -1)) * k;
-            let (nx, ny, nz) = (-dx, dy_down, 1.0);
-            let len = (nx * nx + ny * ny + nz * nz).sqrt();
-            out[j * n + i] = [nx / len, ny / len, nz / len];
-        }
-    }
-    out
+    crate::par::map(n * n, |idx| {
+        let (i, j) = (idx % n, idx / n);
+        let (l, r) = ((i + n - 1) % n, (i + 1) % n);
+        let (u, d) = ((j + n - 1) % n, (j + 1) % n);
+        let dx = (height[j * n + r] - height[j * n + l]) * k;
+        let dy_down = (height[d * n + i] - height[u * n + i]) * k;
+        let (nx, ny, nz) = (-dx, dy_down, 1.0f32);
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        [nx / len, ny / len, nz / len]
+    })
 }
 
 pub fn srgb_to_linear(c: f32) -> f32 {

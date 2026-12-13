@@ -29,19 +29,11 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 /// Fill an n×n field in parallel; `f(u, v)` gets the pixel centre in 0..1.
 pub fn par_fill<F: Fn(f32, f32) -> f32 + Sync>(n: usize, f: F) -> Vec<f32> {
     let mut out = vec![0.0f32; n * n];
-    let threads = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(4).clamp(1, 16);
-    let rows_per = n.div_ceil(threads).max(1);
     let inv = 1.0 / n as f32;
-    std::thread::scope(|s| {
-        for (ci, chunk) in out.chunks_mut(rows_per * n).enumerate() {
-            let f = &f;
-            s.spawn(move || {
-                let j0 = ci * rows_per;
-                for (k, px) in chunk.iter_mut().enumerate() {
-                    let (i, j) = (k % n, j0 + k / n);
-                    *px = f((i as f32 + 0.5) * inv, (j as f32 + 0.5) * inv);
-                }
-            });
+    crate::par::rows(&mut out, n, |j, row| {
+        let v = (j as f32 + 0.5) * inv;
+        for (i, px) in row.iter_mut().enumerate() {
+            *px = f((i as f32 + 0.5) * inv, v);
         }
     });
     out
@@ -58,7 +50,9 @@ const GRAD: [(f32, f32); 8] = [
     (-0.7071, -0.7071),
 ];
 
-/// Periodic gradient (Perlin) noise, roughly -0.7..0.7, repeating fx times across and fy times down.
+/// Periodic gradient (Perlin) noise (the reference version; `fbm_field` is the fast one, and a test
+/// keeps them equal), roughly -0.7..0.7, repeating fx times across and fy times down.
+#[allow(dead_code)]
 pub fn perlin(u: f32, v: f32, fx: i32, fy: i32, seed: u32) -> f32 {
     let (x, y) = (u * fx as f32, v * fy as f32);
     let (x0, y0) = (x.floor(), y.floor());
@@ -78,6 +72,7 @@ pub fn perlin(u: f32, v: f32, fx: i32, fy: i32, seed: u32) -> f32 {
 
 /// Fractal noise: `octaves` layers, each twice the frequency and `gain` times the strength.
 /// `ridged` folds each layer (1 - |n|) for sharp crests, as in bark and cracked rock.
+#[allow(dead_code)]
 pub fn fbm(u: f32, v: f32, fx: i32, fy: i32, octaves: u32, gain: f32, seed: u32, ridged: bool) -> f32 {
     let (mut sum, mut amp, mut fxo, mut fyo) = (0.0, 1.0, fx, fy);
     for o in 0..octaves {
@@ -90,35 +85,134 @@ pub fn fbm(u: f32, v: f32, fx: i32, fy: i32, octaves: u32, gain: f32, seed: u32,
     sum
 }
 
-pub struct CellHit {
-    pub f1: f32,
-    pub f2: f32,
-    pub id: u32,
+/// Periodic Voronoi cells over a whole n×n tile: per pixel, the distance to the nearest and
+/// second-nearest feature point (in cell units) and the nearest cell's random tone (0..1).
+/// Feature points are computed once per cell into a padded table, so each pixel only measures distances.
+/// Fractal noise for a whole n×n tile, row by row. Per octave the gradient grid is precomputed (when it
+/// is small enough) and the row's vertical terms are worked out once, so each pixel costs four table
+/// reads and a few multiplies per octave. Same values as `fbm` at the pixel centres.
+pub fn fbm_field(n: usize, fx: i32, fy: i32, octaves: u32, gain: f32, seed: u32, ridged: bool) -> Vec<f32> {
+    struct Oct {
+        fx: i32,
+        fy: i32,
+        amp: f32,
+        seed: u32,
+        grads: Option<Vec<u8>>,
+    }
+    let mut octs = Vec::new();
+    let (mut amp, mut fxo, mut fyo) = (1.0f32, fx, fy);
+    for o in 0..octaves {
+        let sd = seed.wrapping_add(o * 101);
+        let grads = if (fxo as usize) * (fyo as usize) <= 1 << 20 {
+            let mut g = Vec::with_capacity((fxo * fyo) as usize);
+            for y in 0..fyo {
+                for x in 0..fxo {
+                    g.push((hash(x, y, sd) & 7) as u8);
+                }
+            }
+            Some(g)
+        } else {
+            None
+        };
+        octs.push(Oct { fx: fxo, fy: fyo, amp, seed: sd, grads });
+        amp *= gain;
+        fxo = fxo.saturating_mul(2).min(1 << 20);
+        fyo = fyo.saturating_mul(2).min(1 << 20);
+    }
+    let inv = 1.0 / n as f32;
+    let mut out = vec![0.0f32; n * n];
+    crate::par::rows(&mut out, n, |j, row| {
+        let v = (j as f32 + 0.5) * inv;
+        for o in &octs {
+            let y = v * o.fy as f32;
+            let y0 = y.floor();
+            let ty = y - y0;
+            let iy = (y0 as i32).clamp(0, o.fy - 1);
+            let iy1 = if iy + 1 >= o.fy { 0 } else { iy + 1 };
+            let sy = fade(ty);
+            let step = o.fx as f32 * inv;
+            for (i, px) in row.iter_mut().enumerate() {
+                let x = (i as f32 + 0.5) * step;
+                let x0 = x.floor();
+                let tx = x - x0;
+                let ix = (x0 as i32).clamp(0, o.fx - 1);
+                let ix1 = if ix + 1 >= o.fx { 0 } else { ix + 1 };
+                let gi = |gx: i32, gy: i32| -> usize {
+                    match &o.grads {
+                        Some(g) => g[(gy * o.fx + gx) as usize] as usize,
+                        None => (hash(gx, gy, o.seed) & 7) as usize,
+                    }
+                };
+                let d = |g: usize, dx: f32, dy: f32| GRAD[g].0 * dx + GRAD[g].1 * dy;
+                let sx = fade(tx);
+                let a = lerp(d(gi(ix, iy), tx, ty), d(gi(ix1, iy), tx - 1.0, ty), sx);
+                let b = lerp(d(gi(ix, iy1), tx, ty - 1.0), d(gi(ix1, iy1), tx - 1.0, ty - 1.0), sx);
+                let nv = lerp(a, b, sy);
+                *px += o.amp * if ridged { 1.0 - (nv * 1.4).abs() } else { nv };
+            }
+        }
+    });
+    out
 }
 
-/// Periodic Voronoi cells: distance to the nearest and second-nearest feature point, and the nearest
-/// cell's id. Distances are in cell units, so cells stretch when fx and fy differ.
-pub fn cells(u: f32, v: f32, fx: i32, fy: i32, jitter: f32, seed: u32) -> CellHit {
-    let (x, y) = (u * fx as f32, v * fy as f32);
-    let (ix, iy) = (x.floor() as i32, y.floor() as i32);
-    let mut hit = CellHit { f1: f32::MAX, f2: f32::MAX, id: 0 };
-    for dy in -2..=2 {
-        for dx in -2..=2 {
-            let (cx, cy) = (ix + dx, iy + dy);
+pub struct CellGrid {
+    pub f1: Vec<f32>,
+    pub f2: Vec<f32>,
+    pub tone: Vec<f32>,
+}
+
+pub fn cell_grid(n: usize, fx: i32, fy: i32, jitter: f32, seed: u32) -> CellGrid {
+    let pw = (fx + 4) as usize;
+    let mut pts: Vec<(f32, f32, f32)> = Vec::with_capacity(pw * (fy + 4) as usize);
+    for cy in -2..fy + 2 {
+        for cx in -2..fx + 2 {
             let h = hash(cx.rem_euclid(fx), cy.rem_euclid(fy), seed);
             let px = cx as f32 + 0.5 + jitter * (rand01(h) - 0.5);
             let py = cy as f32 + 0.5 + jitter * (rand01(hash(h as i32, 7, seed)) - 0.5);
-            let d = ((px - x).powi(2) + (py - y).powi(2)).sqrt();
-            if d < hit.f1 {
-                hit.f2 = hit.f1;
-                hit.f1 = d;
-                hit.id = h;
-            } else if d < hit.f2 {
-                hit.f2 = d;
-            }
+            pts.push((px, py, rand01(h)));
         }
     }
-    hit
+    let nn = n * n;
+    let (mut f1, mut f2, mut tone) = (vec![0.0f32; nn], vec![0.0f32; nn], vec![0.0f32; nn]);
+    let inv = 1.0 / n as f32;
+    #[derive(Clone, Copy)]
+    struct P(*mut f32, *mut f32, *mut f32);
+    unsafe impl Send for P {}
+    unsafe impl Sync for P {}
+    let out = P(f1.as_mut_ptr(), f2.as_mut_ptr(), tone.as_mut_ptr());
+    crate::par::for_range(n, (n / (crate::par::threads() * 4)).max(1), &|j0, j1| {
+        let o = out;
+        for j in j0..j1 {
+            let y = (j as f32 + 0.5) * inv * fy as f32;
+            let iy = (y.floor() as i32).clamp(0, fy - 1);
+            for i in 0..n {
+                let x = (i as f32 + 0.5) * inv * fx as f32;
+                let ix = (x.floor() as i32).clamp(0, fx - 1);
+                let (mut d1, mut d2, mut t) = (f32::MAX, f32::MAX, 0.0);
+                for dy in 0..5 {
+                    let row = ((iy + dy) as usize) * pw + ix as usize;
+                    for p in &pts[row..row + 5] {
+                        let d = (p.0 - x) * (p.0 - x) + (p.1 - y) * (p.1 - y);
+                        if d < d1 {
+                            d2 = d1;
+                            d1 = d;
+                            t = p.2;
+                        } else if d < d2 {
+                            d2 = d;
+                        }
+                    }
+                }
+                let k = j * n + i;
+                // SAFETY: each row j is written by exactly one piece.
+                unsafe {
+                    *o.0.add(k) = d1.sqrt();
+                    *o.1.add(k) = d2.sqrt();
+                    *o.2.add(k) = t;
+                }
+            }
+        }
+    });
+    CellGrid { f1, f2, tone }
 }
 
 pub fn stripes(u: f32, v: f32, freq: i32, along_y: bool) -> f32 {
@@ -129,43 +223,63 @@ pub fn stripes(u: f32, v: f32, freq: i32, along_y: bool) -> f32 {
 /// Stretch values so the field spans exactly 0..1 (every pattern output does this, so ranges are
 /// predictable).
 pub fn normalize(f: &mut [f32]) {
-    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-    for &x in f.iter() {
-        lo = lo.min(x);
-        hi = hi.max(x);
-    }
+    let (lo, hi) = crate::par::reduce(
+        f.len(),
+        65536,
+        |a, b| f[a..b].iter().fold((f32::MAX, f32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x))),
+        |p, q| (p.0.min(q.0), p.1.max(q.1)),
+        (f32::MAX, f32::MIN),
+    );
     let range = hi - lo;
-    if range < 1e-6 {
-        f.iter_mut().for_each(|x| *x = 0.5);
-    } else {
-        f.iter_mut().for_each(|x| *x = (*x - lo) / range);
-    }
+    let n = f.len();
+    let ptr = SyncPtr(f.as_mut_ptr());
+    crate::par::for_range(n, 65536, &|a, b| {
+        let p = ptr;
+        for k in a..b {
+            // SAFETY: disjoint pieces of f.
+            unsafe { *p.0.add(k) = if range < 1e-6 { 0.5 } else { (*p.0.add(k) - lo) / range } };
+        }
+    });
 }
 
-/// Wrap-around box blur, radius in pixels, run twice (close to a Gaussian).
+#[derive(Clone, Copy)]
+struct SyncPtr(*mut f32);
+unsafe impl Send for SyncPtr {}
+unsafe impl Sync for SyncPtr {}
+
+/// Transpose an n×n field (in parallel), so column passes can run as row passes.
+fn transpose(f: &[f32], n: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; n * n];
+    crate::par::rows(&mut out, n, |j, row| {
+        for (i, x) in row.iter_mut().enumerate() {
+            *x = f[i * n + j];
+        }
+    });
+    out
+}
+
+/// One wrap-around box-blur pass along rows.
+fn box_rows(f: &[f32], n: usize, r: usize) -> Vec<f32> {
+    let w = 1.0 / (2 * r + 1) as f32;
+    let mut out = vec![0.0f32; n * n];
+    crate::par::rows(&mut out, n, |j, o| {
+        let row = &f[j * n..(j + 1) * n];
+        let mut s: f32 = (0..=2 * r).map(|k| row[(k + n - r) % n]).sum();
+        for i in 0..n {
+            o[i] = s * w;
+            s += row[(i + r + 1) % n] - row[(i + n - r) % n];
+        }
+    });
+    out
+}
+
+/// Wrap-around box blur, radius in pixels, run twice each way (close to a Gaussian).
 pub fn blur(f: &[f32], n: usize, r: usize) -> Vec<f32> {
     let r = r.max(1).min(n / 2);
-    let mut a = f.to_vec();
-    let mut b = vec![0.0; n * n];
-    let w = 1.0 / (2 * r + 1) as f32;
-    for _ in 0..2 {
-        for j in 0..n {
-            let row = &a[j * n..(j + 1) * n];
-            let mut s: f32 = (0..=2 * r).map(|k| row[(k + n - r) % n]).sum();
-            for i in 0..n {
-                b[j * n + i] = s * w;
-                s += row[(i + r + 1) % n] - row[(i + n - r) % n];
-            }
-        }
-        for i in 0..n {
-            let mut s: f32 = (0..=2 * r).map(|k| b[((k + n - r) % n) * n + i]).sum();
-            for j in 0..n {
-                a[j * n + i] = s * w;
-                s += b[((j + r + 1) % n) * n + i] - b[((j + n - r) % n) * n + i];
-            }
-        }
-    }
-    a
+    let a = box_rows(&box_rows(f, n, r), n, r);
+    let t = transpose(&a, n);
+    let b = box_rows(&box_rows(&t, n, r), n, r);
+    transpose(&b, n)
 }
 
 /// Bilinear sample of a periodic field at (u, v) in 0..1, wrapping at the edges.

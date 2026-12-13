@@ -23,26 +23,42 @@ struct Light {
     color: [f32; 3],
 }
 
-/// Shade one sphere panel: GGX specular + Lambert diffuse, metal/roughness workflow.
-fn sphere(m: &Material, normals: &[[f32; 3]], n: usize, light: &Light, out: &mut [f32], ox: usize, sheet_w: usize) {
+/// Bilinear, wrapping sample of an RGB or normal image at (u, v) in 0..1.
+fn sample3(f: &[[f32; 3]], n: usize, u: f32, v: f32) -> [f32; 3] {
+    let x = u * n as f32 - 0.5;
+    let y = v * n as f32 - 0.5;
+    let (x0, y0) = (x.floor(), y.floor());
+    let (tx, ty) = (x - x0, y - y0);
+    let ni = n as i32;
+    let at = |i: i32, j: i32| f[(j.rem_euclid(ni) as usize) * n + i.rem_euclid(ni) as usize];
+    let (i, j) = (x0 as i32, y0 as i32);
+    let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
+    let mut o = [0.0; 3];
+    for k in 0..3 {
+        let top = a[k] + (b[k] - a[k]) * tx;
+        let bot = c[k] + (d[k] - c[k]) * tx;
+        o[k] = top + (bot - top) * ty;
+    }
+    o
+}
+
+/// Shade one sphere panel (PANEL x PANEL, RGB): GGX specular + Lambert diffuse, metal/roughness
+/// workflow. Rows run in parallel; only the texels the sphere shows are sampled.
+fn sphere(m: &Material, normals: &[[f32; 3]], n: usize, light: &Light) -> Vec<f32> {
     let p = PANEL as f32;
-    let ch = |k: usize| -> Vec<f32> { m.color.iter().map(|c| srgb_to_linear(c[k])).collect() };
-    let (cr, cg, cb) = (ch(0), ch(1), ch(2));
-    let nx: Vec<f32> = normals.iter().map(|v| v[0]).collect();
-    let ny: Vec<f32> = normals.iter().map(|v| v[1]).collect();
-    let nz: Vec<f32> = normals.iter().map(|v| v[2]).collect();
     let l = norm(light.dir);
     let view = [0.0, 0.0, 1.0];
     let h = norm([l[0] + view[0], l[1] + view[1], l[2] + view[2]]);
-    for y in 0..PANEL {
+    let mut out = vec![0.0f32; PANEL * PANEL * 3];
+    crate::par::rows(&mut out, PANEL * 3, |y, row| {
         for x in 0..PANEL {
             let sx = (x as f32 + 0.5) / p * 2.0 - 1.0;
             let sy = 1.0 - (y as f32 + 0.5) / p * 2.0;
             let r2 = sx * sx + sy * sy;
-            let o = (y * sheet_w + ox + x) * 3;
+            let o = x * 3;
             if r2 >= 0.92 {
                 let bg = 0.30 + 0.06 * (1.0 - (y as f32 / p));
-                out[o..o + 3].copy_from_slice(&[bg, bg, bg]);
+                row[o..o + 3].copy_from_slice(&[bg, bg, bg]);
                 continue;
             }
             let rr = 0.92f32.sqrt();
@@ -51,20 +67,20 @@ fn sphere(m: &Material, normals: &[[f32; 3]], n: usize, light: &Light, out: &mut
             let nrm = [px, py, pz];
             let phi = px.atan2(pz);
             // Two repeats around, one from top to bottom.
-            let u = (phi / std::f32::consts::TAU + 0.5) * 2.0;
-            let v = py.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
+            let u = ((phi / std::f32::consts::TAU + 0.5) * 2.0).rem_euclid(1.0);
+            let v = (py.clamp(-1.0, 1.0).acos() / std::f32::consts::PI).rem_euclid(1.0);
             let t = norm([phi.cos(), 0.0, -phi.sin()]);
             let b = cross(nrm, t);
-            let s = |f: &[f32]| sample(f, n, u.rem_euclid(1.0), v.rem_euclid(1.0));
-            let tn = [s(&nx), s(&ny), s(&nz)];
+            let tn = sample3(normals, n, u, v);
             let nn = norm([
                 t[0] * tn[0] + b[0] * tn[1] + nrm[0] * tn[2],
                 t[1] * tn[0] + b[1] * tn[1] + nrm[1] * tn[2],
                 t[2] * tn[0] + b[2] * tn[1] + nrm[2] * tn[2],
             ]);
-            let albedo = [s(&cr), s(&cg), s(&cb)];
-            let rough = s(&m.rough).clamp(0.03, 1.0);
-            let metal = s(&m.metal).clamp(0.0, 1.0);
+            let c = sample3(&m.color, n, u, v);
+            let albedo = [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2])];
+            let rough = sample(&m.rough, n, u, v).clamp(0.03, 1.0);
+            let metal = sample(&m.metal, n, u, v).clamp(0.0, 1.0);
             let ndl = dot(nn, l).max(0.0);
             let ndv = dot(nn, view).max(1e-3);
             let ndh = dot(nn, h).max(0.0);
@@ -74,19 +90,18 @@ fn sphere(m: &Material, normals: &[[f32; 3]], n: usize, light: &Light, out: &mut
             let k = (rough + 1.0).powi(2) / 8.0;
             let g = (ndl / (ndl * (1.0 - k) + k)) * (ndv / (ndv * (1.0 - k) + k));
             let fw = (1.0 - vdh).powi(5);
-            let mut px_out = [0.0; 3];
-            for c in 0..3 {
-                let f0 = 0.04 * (1.0 - metal) + albedo[c] * metal;
+            for ch in 0..3 {
+                let f0 = 0.04 * (1.0 - metal) + albedo[ch] * metal;
                 let f = f0 + (1.0 - f0) * fw;
                 let spec = d * g * f / (4.0 * ndl.max(1e-3) * ndv);
-                let diffuse = albedo[c] * (1.0 - metal) / std::f32::consts::PI;
-                let ambient = 0.10 * albedo[c] * (1.0 - metal) + 0.06 * f0;
-                let lit = (diffuse + spec) * ndl * light.color[c] * 3.2 + ambient;
-                px_out[c] = linear_to_srgb(lit / (1.0 + lit * 0.25));
+                let diffuse = albedo[ch] * (1.0 - metal) / std::f32::consts::PI;
+                let ambient = 0.10 * albedo[ch] * (1.0 - metal) + 0.06 * f0;
+                let lit = (diffuse + spec) * ndl * light.color[ch] * 3.2 + ambient;
+                row[o + ch] = linear_to_srgb(lit / (1.0 + lit * 0.25));
             }
-            out[o..o + 3].copy_from_slice(&px_out);
         }
-    }
+    });
+    out
 }
 
 /// Six panels side by side: colour | roughness | height | normal | sphere, soft key light | sphere,
@@ -114,7 +129,12 @@ pub fn preview(m: &Material, normals: &[[f32; 3]], n: usize) -> (usize, usize, V
     }
     let key = Light { dir: [-0.55, 0.6, 0.6], color: [1.0, 0.96, 0.9] };
     let raking = Light { dir: [0.95, -0.1, 0.25], color: [0.8, 0.88, 1.0] };
-    sphere(m, normals, n, &key, &mut out, PANEL * 4, w);
-    sphere(m, normals, n, &raking, &mut out, PANEL * 5, w);
+    for (panel, light) in [(4, &key), (5, &raking)] {
+        let sp = sphere(m, normals, n, light);
+        for y in 0..PANEL {
+            let o = (y * w + panel * PANEL) * 3;
+            out[o..o + PANEL * 3].copy_from_slice(&sp[y * PANEL * 3..(y + 1) * PANEL * 3]);
+        }
+    }
     (w, PANEL, out)
 }
