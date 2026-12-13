@@ -1,0 +1,16 @@
+[package]
+name = "patina"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "An AI-native procedural material language: text in, PBR texture maps and a checkable report out."
+readme = "README.md"
+
+# No dependencies, on purpose: the whole tool builds in seconds and starts instantly.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

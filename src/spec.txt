@@ -1,0 +1,24 @@
+Patina (procedural PBR materials; text in, maps + report out; every pattern tiles and spans 0..1)
+Statements: `name = expr` or `def name(a, b=1) = expr`. # starts a comment. `out` (or the last assignment) is exported.
+Expr: numbers, "strings", "#hex" colours, + - * / (fields and colours broadcast), a | f(x) means f(a, x).
+Continue a line with a trailing operator or a leading |. Brackets may span lines. `tile` = metres per texture (1).
+Patterns (scale = repeats across the tile; sx/sy stretch it):
+  noise(scale=4, octaves=1, seed=0, gain=0.5, sx=1, sy=1)  ridged(...same)   smooth / sharp-crested fractal noise
+  cells(scale=4, seed, jitter=1, sx, sy) one random tone per cell   voronoi(...) distance to cell centre
+  cracks(scale=4, width=0.06, seed, jitter, sx, sy) 1 on the lines between cells   stripes(freq=8, dir="x")
+  gradient(dir="y")  (does NOT tile: strict mode refuses it)
+Field ops: invert(f) remap(f,lo,hi) levels(f,lo,hi) threshold(f,t=0.5,soft=0.05) contrast(f,k) pow(f,e) clamp(f,lo,hi)
+  blur(f, radius=0.01) warp(f, by, amount=0.05) cavity(f, radius=0.03) peaks(f, radius) max(a,b) min(a,b) mix(a,b,t)
+  cavity = where f is lower than its surroundings (crevices); peaks = higher (exposed edges).
+Colour: ramp(f, "#c0", "#c1", ...up to 8) rgb(r,g,b)   mix works on colours too.
+Material: material(color="#808080", rough=0.5, metal=0, height=0.5, normal=1, kind="")   any channel: number or field
+  layer(base, top, mask) wet(m, amount=0.5) color_of(m) rough_of(m) metal_of(m) height_of(m) mix(m1, m2, t)
+  kind enables range checks: stone moss bark plaster matte wood rust metal polished
+Recipes (prelude): stone(scale=5,seed,dark,light,matte=0.88) moss(clump=0.03,seed,deep,lush,dry)
+  bark(plate=0.08,seed,dark,light,along=4) plaster(seed,dark,light,matte=0.92) iron(seed,dark,light,polish=0.35) rust(seed)
+Report: colour brightness/saturation/validity, roughness, metal, height, seam score, layer coverage, checks.
+Strict (default): errors (albedo outside sRGB 30..240 on >10%, part-metal on >25%, seam >3) write nothing, exit 3.
+Example:
+  rock = stone(scale=4, seed=2)
+  where = cavity(rock | height_of, 0.04) | threshold(0.4, soft=0.1)
+  out = rock | layer(moss(clump=0.03), where) | wet(0.15)

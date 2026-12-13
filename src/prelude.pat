@@ -1,0 +1,53 @@
+# Patina standard recipes. Written in Patina itself, so you can read, copy and change them.
+# Sizes are in metres; `tile` is how many metres one texture covers (default 1).
+
+# Stone blocks: cells give each stone its own tone, cracks run between them, fine noise roughens it.
+def stone(scale=5, seed=1, dark="#55574f", light="#7d7f77", matte=0.88) = material(
+  color = (cells(scale, seed=seed) * 0.45 + noise(scale * 4, octaves=4, seed=seed + 1) * 0.55)
+    * (0.55 + 0.45 * invert(cracks(scale, 0.08, seed=seed)))
+    | ramp(dark, light),
+  rough = matte - noise(scale * 6, octaves=2, seed=seed + 2) * 0.1,
+  height = invert(cracks(scale, 0.08, seed=seed)) * 0.65 + noise(scale * 6, octaves=4, seed=seed + 3) * 0.35,
+  kind = "stone")
+
+# Moss: clumps `clump` metres across, with fine fuzz inside each clump. Very rough, never shiny.
+def moss(clump=0.03, seed=7, deep="#26361a", lush="#41592a", dry="#727b3f") = material(
+  color = noise(tile / clump, octaves=3, seed=seed) * 0.65 + noise(tile * 3 / clump, octaves=2, seed=seed + 1) * 0.35
+    | ramp(deep, lush, dry),
+  rough = 0.95,
+  height = noise(tile / clump, octaves=3, seed=seed) * 0.7 + noise(tile * 3 / clump, seed=seed + 1) * 0.3,
+  kind = "moss")
+
+# Bark: plates `plate` metres across, stretched `along` times down the texture (the branch direction),
+# with deep fissures between them.
+def bark(plate=0.08, seed=3, dark="#2b241e", light="#6e6153", along=4) = material(
+  color = (cells(tile / plate, seed=seed, sy=1 / along) * 0.35 + ridged(tile / plate, octaves=4, seed=seed + 1, sy=1 / along) * 0.65)
+    * (0.5 + 0.5 * invert(cracks(tile / plate, 0.2, seed=seed, sy=1 / along)))
+    | ramp(dark, light),
+  rough = 0.9,
+  height = invert(cracks(tile / plate, 0.2, seed=seed, sy=1 / along)) * 0.55 + ridged(tile / plate, octaves=4, seed=seed + 1, sy=1 / along) * 0.45,
+  kind = "bark")
+
+# Matte plaster: soft blotchy tone, very fine grain, almost no relief.
+def plaster(seed=11, dark="#bdb5a6", light="#d8d1c3", matte=0.92) = material(
+  color = noise(tile * 2, octaves=6, seed=seed) | ramp(dark, light),
+  rough = matte - noise(tile * 8, octaves=3, seed=seed + 1) * 0.06,
+  height = noise(tile * 24, octaves=4, seed=seed + 2),
+  normal = 0.3,
+  kind = "plaster")
+
+# Bare iron: fully metal, fine brushed variation in roughness.
+def iron(seed=21, dark="#9a9da1", light="#b4b7bb", polish=0.35) = material(
+  color = noise(tile * 6, octaves=4, seed=seed) | ramp(dark, light),
+  rough = polish + noise(tile * 10, octaves=3, seed=seed + 1) * 0.15,
+  metal = 1,
+  height = noise(tile * 30, octaves=3, seed=seed + 2),
+  normal = 0.04,
+  kind = "metal")
+
+# Rust: rough, not metal, orange-brown blotches.
+def rust(seed=23) = material(
+  color = noise(tile * 10, octaves=5, seed=seed) | ramp("#4a2513", "#8a4420", "#a8642f"),
+  rough = 0.9,
+  height = noise(tile * 14, octaves=4, seed=seed + 1),
+  kind = "rust")

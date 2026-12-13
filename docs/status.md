@@ -1,0 +1,58 @@
+# Status
+
+Progress against [ideal.md](ideal.md). Newest first.
+
+## 0.1.0 — first prototype (13 December 2026)
+
+Built in one session to test the two intentions: **fast iteration** and **native to AI**.
+
+**Works**
+- [x] Pipe language with numbers, strings, fields, colours and materials; `def` recipes with defaults;
+      `|` chaining; line continuation; broadcasting arithmetic.
+- [x] Periodic patterns that tile by construction and always span 0..1: `noise`, `ridged` (fractal,
+      stretchable with `sx`/`sy`), `cells`, `voronoi`, `cracks`, `stripes`, plus non-tiling `gradient`.
+- [x] Field operations: `invert remap levels threshold contrast pow clamp blur warp max min mix`, and
+      shape-aware masks from height: `cavity` (crevices) and `peaks` (exposed edges).
+- [x] Materials: colour, roughness, metalness and height, with normals derived from height;
+      `layer`, `wet`, getters.
+- [x] Recipes written in Patina itself, with sizes in metres: `stone moss bark plaster iron rust`.
+- [x] Report after every run, as text or JSON: albedo brightness and saturation, physical validity,
+      roughness, metal, height range, a robust seam score, and layer coverage.
+- [x] Per-kind range checks (stone, moss, bark, plaster, matte, wood, rust, metal, polished), applied
+      only to the parts not covered by layers.
+- [x] Strict mode: refuses invalid albedo, large part-metal areas and seams; writes nothing; exit 3.
+- [x] Error messages with line numbers and "did you mean" suggestions.
+- [x] Outputs: albedo, roughness, metallic, 16-bit height, OpenGL normal and a preview sheet with the
+      material on spheres under two lights. Dependency-free PNG writer with real compression.
+- [x] `spec`, `prelude`, `check`, `bench` commands. Five tests, including every example.
+
+**Measured** (Windows, release build, `examples/mossy_stone.pat`, best of 3)
+
+| Size | Evaluate | Check | Write 5 maps |
+|---|---|---|---|
+| 256 px | 21 ms | 6 ms | 21 ms |
+| 512 px | 58 ms | 27 ms | 65 ms |
+| 1024 px | 197 ms | 122 ms | 220 ms |
+
+Clean release build: about 3 seconds. A full `eval` at 512 px with preview, including process start:
+about 0.25 s.
+
+**Known weaknesses**
+- Bark reads as stretched plates (pine-like); long continuous fissures need a better pattern.
+- Placement uses the material's own height only; there is no mesh yet, so no `up`, `edge` or
+  `near_ground`.
+- The "kind" ranges are hand-set from typical values, not yet measured from a scanned library.
+- `layer` coverage is reported for every layer call, including ones inside recipes.
+
+## Next
+
+1. **Agent loop test**: give an agent only `patina spec` and a set of target descriptions; record
+   attempts, tokens and pass rate (benchmark §2.6).
+2. **Photo matching**: compare a material's maps and lit renders with a CC0 scanned material
+   (benchmark §2.1).
+3. **Meshes**: read a GLB (and Sculta's face tags), compute orientation, curvature and occlusion,
+   and resolve `up`, `edge`, `crevice`, `near_ground` and `along`; triplanar projection; bake to UVs.
+4. **Export**: write maps into a GLB material, plus MaterialX/OpenPBR.
+5. **MCP server** with `eval`, `check` and `export` tools.
+6. **Measured kind ranges** from a CC0 scanned library (MatSynth, ambientCG, Poly Haven).
+7. **Image-model detail layer**: accept a delit painted texture as one masked layer.

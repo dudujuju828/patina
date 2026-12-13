@@ -1,0 +1,278 @@
+//! The numbers an agent reads after every run, and the strict checks that refuse impossible materials.
+
+use crate::eval::LayerLog;
+use crate::material::Material;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Severity {
+    Note,
+    Warn,
+    Error,
+}
+
+pub struct Diag {
+    pub sev: Severity,
+    pub code: &'static str,
+    pub msg: String,
+}
+
+pub struct Stats {
+    pub p01: f32,
+    pub mean: f32,
+    pub p99: f32,
+}
+
+pub struct Report {
+    pub kind: String,
+    pub albedo_l: Stats,
+    pub sat_p99: f32,
+    pub valid_albedo: f32,
+    pub rough: Stats,
+    pub metal_mean: f32,
+    pub metal_partial: f32,
+    pub height_range: f32,
+    pub seam: f32,
+    pub layers: Vec<(String, f32)>,
+    pub diags: Vec<Diag>,
+}
+
+/// Expected ranges per material kind: (kind, roughness lo..hi, mean albedo luminance lo..hi in sRGB
+/// 0..255, metal expected, max saturation). Roughly what scanned material libraries show.
+const KINDS: &[(&str, (f32, f32), (f32, f32), bool, f32)] = &[
+    ("stone", (0.55, 1.0), (45.0, 200.0), false, 0.45),
+    ("moss", (0.8, 1.0), (30.0, 150.0), false, 0.85),
+    ("bark", (0.7, 1.0), (25.0, 140.0), false, 0.6),
+    ("plaster", (0.75, 1.0), (100.0, 240.0), false, 0.35),
+    ("matte", (0.75, 1.0), (30.0, 240.0), false, 1.0),
+    ("wood", (0.4, 0.9), (40.0, 200.0), false, 0.8),
+    ("rust", (0.7, 1.0), (35.0, 160.0), false, 0.85),
+    ("metal", (0.05, 0.8), (120.0, 255.0), true, 0.5),
+    ("polished", (0.0, 0.35), (30.0, 240.0), false, 1.0),
+];
+
+pub fn known_kinds() -> Vec<&'static str> {
+    KINDS.iter().map(|k| k.0).collect()
+}
+
+fn stats(mut v: Vec<f32>) -> Stats {
+    if v.is_empty() {
+        return Stats { p01: 0.0, mean: 0.0, p99: 0.0 };
+    }
+    let mean = v.iter().sum::<f32>() / v.len() as f32;
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let at = |p: f32| v[((v.len() - 1) as f32 * p) as usize];
+    Stats { p01: at(0.01), mean, p99: at(0.99) }
+}
+
+fn lum(c: [f32; 3]) -> f32 {
+    (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) * 255.0
+}
+
+/// Seam score: the average difference across the tile's wrap-around border, divided by the largest
+/// average difference across any ordinary column or row border inside the tile. A seamless texture
+/// scores 1.0 or less (its wrap border is just another border); a visible seam scores far above 1.
+fn seam_score(f: &[f32], n: usize) -> f32 {
+    let mut col = vec![0.0f64; n]; // col[i]: mean |f(i) - f(i+1)| down the whole border after column i
+    let mut row = vec![0.0f64; n];
+    for j in 0..n {
+        for i in 0..n {
+            let x = f[j * n + i];
+            col[i] += (x - f[j * n + (i + 1) % n]).abs() as f64;
+            row[j] += (x - f[((j + 1) % n) * n + i]).abs() as f64;
+        }
+    }
+    let score = |b: &[f64]| -> f32 {
+        let wrap = b[n - 1];
+        let worst_inner = b[..n - 1].iter().cloned().fold(0.0f64, f64::max);
+        if worst_inner < 1e-9 {
+            if wrap < 1e-9 {
+                1.0
+            } else {
+                99.0
+            }
+        } else {
+            ((wrap / worst_inner) as f32).max(0.0)
+        }
+    };
+    score(&col).max(score(&row))
+}
+
+pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
+    let mut diags = Vec::new();
+    let nn = n * n;
+    let lums: Vec<f32> = m.color.iter().map(|&c| lum(c)).collect();
+    let albedo_l = stats(lums.clone());
+    let sats_all: Vec<f32> = m
+        .color
+        .iter()
+        .map(|c| {
+            let mx = c[0].max(c[1]).max(c[2]);
+            let mn = c[0].min(c[1]).min(c[2]);
+            if mx < 1e-4 {
+                0.0
+            } else {
+                (mx - mn) / mx
+            }
+        })
+        .collect();
+    let sat_p99 = stats(sats_all.clone()).p99;
+    let rough = stats(m.rough.to_vec());
+    let metal_mean = m.metal.iter().sum::<f32>() / nn as f32;
+    let metal_partial = m.metal.iter().filter(|&&x| x > 0.1 && x < 0.9).count() as f32 / nn as f32;
+    let hs = stats(m.height.to_vec());
+    let height_range = hs.p99 - hs.p01;
+
+    // Non-metal albedo should sit roughly in sRGB 30..240: darker than charcoal or brighter than fresh
+    // snow is not a real surface colour (lighting belongs to the renderer, not the texture).
+    let (mut nonmetal, mut ok) = (0usize, 0usize);
+    for k in 0..nn {
+        if m.metal[k] < 0.5 {
+            nonmetal += 1;
+            if (30.0..=240.0).contains(&lums[k]) {
+                ok += 1;
+            }
+        }
+    }
+    let valid_albedo = if nonmetal == 0 { 1.0 } else { ok as f32 / nonmetal as f32 };
+    let bad = 1.0 - valid_albedo;
+    if bad > 0.10 {
+        diags.push(Diag { sev: Severity::Error, code: "albedo_range", msg: format!("{:.0}% of non-metal colour is outside sRGB 30..240 (too dark or too bright to be a real surface); brighten the darkest ramp stop or darken the brightest", bad * 100.0) });
+    } else if bad > 0.01 {
+        diags.push(Diag { sev: Severity::Warn, code: "albedo_range", msg: format!("{:.1}% of non-metal colour is outside sRGB 30..240", bad * 100.0) });
+    }
+
+    if metal_partial > 0.25 {
+        diags.push(Diag { sev: Severity::Error, code: "metal_partial", msg: format!("{:.0}% of the surface is part-metal (0.1..0.9); real surfaces are metal or not, so use 0 or 1 and blend only at edges", metal_partial * 100.0) });
+    } else if metal_partial > 0.05 {
+        diags.push(Diag { sev: Severity::Warn, code: "metal_partial", msg: format!("{:.0}% of the surface is part-metal; fine at rust edges, wrong over large areas", metal_partial * 100.0) });
+    }
+
+    if rough.p01 < 0.02 {
+        diags.push(Diag { sev: Severity::Warn, code: "rough_zero", msg: "some roughness is ~0 (perfect mirror); almost nothing real is that smooth".into() });
+    }
+
+    let seam = seam_score(&lums, n).max(seam_score(&m.height, n)).max(seam_score(&m.rough, n));
+    if seam > 3.0 {
+        diags.push(Diag { sev: Severity::Error, code: "seam", msg: format!("tile edges don't match (seam score {seam:.1}; 1.0 or less is seamless); a non-repeating pattern such as gradient() was used, so the texture will show lines when it repeats") });
+    } else if seam > 1.5 {
+        diags.push(Diag { sev: Severity::Warn, code: "seam", msg: format!("tile edges may show a faint line (seam score {seam:.2})") });
+    }
+
+    if height_range < 0.02 {
+        diags.push(Diag { sev: Severity::Note, code: "flat", msg: "height is nearly flat, so the normal map shows no relief".into() });
+    }
+
+    if m.kind.is_empty() {
+        diags.push(Diag { sev: Severity::Note, code: "no_kind", msg: format!("no kind given, so no range checks; set kind= to one of {}", known_kinds().join(", ")) });
+    } else if let Some(&(_, (rlo, rhi), (llo, lhi), metal, smax)) = KINDS.iter().find(|k| k.0 == m.kind) {
+        // Only judge the pixels that are still mostly the base kind (layers such as moss or rust on
+        // top are their own kinds).
+        let base: Vec<usize> = (0..nn).filter(|&k| m.base_share.as_ref().map_or(1.0, |b| b[k]) >= 0.5).collect();
+        let share = base.len() as f32 / nn as f32;
+        if share < 0.05 {
+            diags.push(Diag { sev: Severity::Note, code: "kind_hidden", msg: format!("layers cover {:.0}% of the {}, so its range checks were skipped", (1.0 - share) * 100.0, m.kind) });
+        } else {
+            let cnt = base.len() as f32;
+            let r = base.iter().map(|&k| m.rough[k]).sum::<f32>() / cnt;
+            let l = base.iter().map(|&k| lums[k]).sum::<f32>() / cnt;
+            let mm = base.iter().map(|&k| m.metal[k]).sum::<f32>() / cnt;
+            let sp = stats(base.iter().map(|&k| sats_all[k]).collect()).p99;
+            let scope = if share < 0.999 { format!(" (checked on the {:.0}% not covered by layers)", share * 100.0) } else { String::new() };
+            if r < rlo || r > rhi {
+                diags.push(Diag { sev: Severity::Warn, code: "kind_rough", msg: format!("{} usually has roughness {rlo:.2}..{rhi:.2}; this averages {r:.2}{scope}", m.kind) });
+            }
+            if l < llo || l > lhi {
+                diags.push(Diag { sev: Severity::Warn, code: "kind_albedo", msg: format!("{} usually has mean brightness {llo:.0}..{lhi:.0} (sRGB); this is {l:.0}{scope}", m.kind) });
+            }
+            if metal && mm < 0.8 {
+                diags.push(Diag { sev: Severity::Warn, code: "kind_metal", msg: format!("{} should be metal (metal=1); this averages {mm:.2}{scope}", m.kind) });
+            }
+            if !metal && mm > 0.2 {
+                diags.push(Diag { sev: Severity::Warn, code: "kind_metal", msg: format!("{} is not a metal, but metal averages {mm:.2}{scope}", m.kind) });
+            }
+            if sp > smax {
+                diags.push(Diag { sev: Severity::Warn, code: "kind_saturation", msg: format!("{} is rarely this saturated (top 1% saturation {sp:.2}, usual max {smax:.2}){scope}", m.kind) });
+            }
+        }
+    } else {
+        diags.push(Diag { sev: Severity::Note, code: "unknown_kind", msg: format!("kind \"{}\" has no range checks yet{}", m.kind, crate::eval::suggest(&m.kind, known_kinds().into_iter())) });
+    }
+
+    diags.sort_by(|a, b| b.sev.cmp(&a.sev));
+    Report {
+        kind: m.kind.clone(),
+        albedo_l,
+        sat_p99,
+        valid_albedo,
+        rough,
+        metal_mean,
+        metal_partial,
+        height_range,
+        seam,
+        layers: layers.iter().map(|l| (l.kind.clone(), l.coverage)).collect(),
+        diags,
+    }
+}
+
+impl Report {
+    pub fn has_errors(&self) -> bool {
+        self.diags.iter().any(|d| d.sev == Severity::Error)
+    }
+
+    pub fn text(&self) -> String {
+        let kind = if self.kind.is_empty() { "-".to_string() } else { self.kind.clone() };
+        let mut s = format!("kind={kind}\n");
+        s += &format!(
+            "- color: L {:.0}..{:.0} mean {:.0} (sRGB)  sat<={:.2}  valid {:.1}%\n",
+            self.albedo_l.p01, self.albedo_l.p99, self.albedo_l.mean, self.sat_p99, self.valid_albedo * 100.0
+        );
+        s += &format!("- rough: {:.2}..{:.2} mean {:.2}\n", self.rough.p01, self.rough.p99, self.rough.mean);
+        s += &format!("- metal: mean {:.2}  part-metal {:.1}%\n", self.metal_mean, self.metal_partial * 100.0);
+        s += &format!("- height: range {:.2}\n", self.height_range);
+        s += &format!("- tiling: seam {:.2} (<=1.0 seamless)\n", self.seam);
+        for (k, c) in &self.layers {
+            s += &format!("- layer {k}: covers {:.1}%\n", c * 100.0);
+        }
+        for d in &self.diags {
+            let tag = match d.sev {
+                Severity::Error => "ERROR",
+                Severity::Warn => "WARN",
+                Severity::Note => "NOTE",
+            };
+            s += &format!("{tag} [{}] {}\n", d.code, d.msg);
+        }
+        s
+    }
+
+    pub fn json(&self, extra: &str) -> String {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let st = |s: &Stats| format!("{{\"p01\":{:.4},\"mean\":{:.4},\"p99\":{:.4}}}", s.p01, s.mean, s.p99);
+        let layers: Vec<String> = self.layers.iter().map(|(k, c)| format!("{{\"kind\":\"{}\",\"coverage\":{:.4}}}", esc(k), c)).collect();
+        let diags: Vec<String> = self
+            .diags
+            .iter()
+            .map(|d| {
+                let sev = match d.sev {
+                    Severity::Error => "error",
+                    Severity::Warn => "warn",
+                    Severity::Note => "note",
+                };
+                format!("{{\"severity\":\"{sev}\",\"code\":\"{}\",\"message\":\"{}\"}}", d.code, esc(&d.msg))
+            })
+            .collect();
+        format!(
+            "{{{extra}\"kind\":\"{}\",\"albedo_luminance\":{},\"saturation_p99\":{:.4},\"albedo_valid\":{:.4},\"roughness\":{},\"metal_mean\":{:.4},\"metal_partial\":{:.4},\"height_range\":{:.4},\"seam\":{:.4},\"layers\":[{}],\"diagnostics\":[{}]}}",
+            esc(&self.kind),
+            st(&self.albedo_l),
+            self.sat_p99,
+            self.valid_albedo,
+            st(&self.rough),
+            self.metal_mean,
+            self.metal_partial,
+            self.height_range,
+            self.seam,
+            layers.join(","),
+            diags.join(",")
+        )
+    }
+}
