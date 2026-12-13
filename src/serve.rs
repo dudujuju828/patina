@@ -79,6 +79,7 @@ fn tools() -> Json {
                 ("material_size", int("Size the materials are evaluated at (default: chosen from the parts' texel density, 1024 or 2048).")),
                 ("fast", bl("Store textures uncompressed: faster, larger file (default false).")),
                 ("preview", bl("Return a picture of the textured model: two views, and the same views with each layer in its own colour (default true).")),
+                ("write", bl("Write the textured model (default true). false = report and preview only, the fast loop while tuning: the model's geometry and sheltered() rays are kept between calls, so repeat applies cost little.")),
             ],
             &["model", "maps"],
         ),
@@ -169,6 +170,7 @@ fn call(name: &str, args: &Json, cache: &mut Cache) -> Result<(Vec<Json>, bool),
                 compress: !b("fast").unwrap_or(false),
                 preview: b("preview").unwrap_or(true),
                 picture: false,
+                write: b("write").unwrap_or(true),
             };
             cache.trim(engine::cache_budget());
             match crate::apply::apply(&job, cache) {

@@ -187,6 +187,16 @@ JSON):
 | The same, with the preview image returned | +11 ms |
 | Bake all maps at 1024 px | 170 ms |
 
+Texturing a model is the same loop. `patina_apply` keeps the model's geometry and its `sheltered()`
+rays between calls, and with `"write": false` (CLI: `apply --check`) it only reports and previews.
+Measured on a two-part crate (476 triangles, two scripts with `sheltered`, 1024 px, a busy desktop):
+
+| Call | Round trip |
+|---|---|
+| First apply, report and preview | about 500 ms |
+| Change a `cover()` share, apply again | about 270 ms (evaluate 40, bake 110, preview 90) |
+| Final apply, writing the model | about 300 ms |
+
 For a person editing by hand, `patina watch file.pat --out DIR` does the same on every save.
 
 ## Commands
@@ -196,7 +206,7 @@ For a person editing by hand, `patina watch file.pat --out DIR` does the same on
 | `patina eval FILE [--out DIR] [--size PX] [--tile M] [--json] [--no-strict] [--no-preview] [--fast]` | Bake maps + preview, print the report |
 | `patina check FILE [--json]` | Report only, write nothing (the fast loop) |
 | `patina inspect MODEL.glb [--json]` | The model's parts (the names `--map` takes), sizes, heights and UVs |
-| `patina apply MODEL.glb --map PART=FILE [--map ...] [--out OUT.glb] [--size PX] [--material-size PX] [--no-preview] [--picture P.png]` | Texture a model's parts (surface words measured on it); writes `OUT_preview.png`, and with `--picture` one plain view for a catalogue |
+| `patina apply MODEL.glb --map PART=FILE [--map ...] [--out OUT.glb] [--size PX] [--material-size PX] [--no-preview] [--picture P.png] [--check]` | Texture a model's parts (surface words measured on it); writes `OUT_preview.png`, and with `--picture` one plain view for a catalogue; `--check` reports and previews only |
 | `patina serve` | MCP server for agents, with the step cache |
 | `patina watch FILE [--out DIR]` | Re-run on every save, reusing unchanged steps |
 | `patina bench FILE` | Timings at 256, 512, 1024 and 2048 px |

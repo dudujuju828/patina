@@ -30,10 +30,12 @@ USAGE:
   patina eval  <file.pat|-> [--out DIR] [--size PX] [--tile M] [--json] [--no-strict] [--no-preview]
   patina check <file.pat|-> [--size PX] [--tile M] [--json]     report only, write nothing
   patina apply <model.glb> --map PART=file.pat [--map ...] [--out out.glb] [--size PX] [--material-size PX]
-               [--preview FILE.png | --no-preview] [--picture FILE.png]   put materials on a model's parts (by node,
+               [--preview FILE.png | --no-preview] [--picture FILE.png] [--check]
+                                                                  put materials on a model's parts (by node,
                                                                   mesh or material name; * = the rest) and
                                                                   write <out>_preview.png: look at it.
-                                                                  --picture: one plain catalogue view, 1024 px
+                                                                  --picture: one plain catalogue view, 1024 px.
+                                                                  --check: report and preview only, write no model
   patina inspect <model.glb> [--json]                             the model's parts (names for --map), sizes,
                                                                   heights and whether each has UVs
   patina watch <file.pat> [--out DIR]                             re-run on every save, reusing unchanged steps
@@ -62,6 +64,7 @@ struct Opts {
     material_size: Option<usize>,
     preview_path: Option<PathBuf>,
     picture: Option<PathBuf>,
+    check_only: bool,
     out_set: bool,
     size_set: bool,
 }
@@ -84,6 +87,7 @@ fn parse_args() -> Result<Opts, String> {
         material_size: None,
         preview_path: None,
         picture: None,
+        check_only: false,
         out_set: false,
         size_set: false,
     };
@@ -107,6 +111,7 @@ fn parse_args() -> Result<Opts, String> {
             "--no-strict" => o.strict = false,
             "--strict" => o.strict = true,
             "--no-preview" => o.preview = false,
+            "--check" => o.check_only = true,
             "--picture" => o.picture = Some(PathBuf::from(args.next().ok_or("--picture needs a .png path")?)),
             "--preview" => {
                 o.preview_path = Some(PathBuf::from(args.next().ok_or("--preview needs a .png path")?));
@@ -224,6 +229,7 @@ fn run() -> Result<ExitCode, String> {
                 compress: o.compress,
                 preview: o.preview,
                 picture: o.picture.is_some(),
+                write: !o.check_only,
             };
             match apply::apply(&job, &mut eval::Cache::default()) {
                 Ok(mut r) => {

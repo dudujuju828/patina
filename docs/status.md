@@ -2,6 +2,23 @@
 
 Progress against [ideal.md](ideal.md). Newest first.
 
+## 0.6.0 — the fast loop (13 December 2026)
+
+An agent texturing a model applies, looks, changes a number and applies again, on the same model.
+That loop is what got faster:
+
+- [x] **The model is worked out once.** A resident server keeps each part's `sheltered()` map,
+      keyed by the model file's bytes, the part, the bake size and the distance; an unchanged model
+      never casts its rays twice. Written textures are byte-identical with and without the cache (test).
+- [x] **Check-only applies**: `apply --check` / `patina_apply` `"write": false` report and preview
+      without encoding or writing anything.
+- [x] **Materials no sharper than can be seen**: the automatic material size aims at 1024 px/m (a
+      texel about 1 mm, the usual first-person density) however densely a small part bakes. Tiny parts
+      no longer force 2048 px materials (4x the evaluation) or a warning.
+- Measured on a two-part crate over MCP, on a busy desktop: first apply about 500 ms; each change
+  after it about 270 ms (it was about 500 ms and wrote a model every time).
+- `PATINA_TIMING=1` prints where an apply's time goes, per script and per part.
+
 ## 0.5.0 — agents test it, and a skill that makes whole models (13 December 2026)
 
 ![A crate made from one sentence by an agent following skills/make-model: Sculta shape, Patina materials.](images/crate_picture.png)

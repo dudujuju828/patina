@@ -38,11 +38,12 @@ Surface words, measured on the model by `patina apply` (elsewhere they read 0, p
   project = "world" (default: patterns fixed in the world, texture up = world up) or "pieces" (each separate
   piece in its own frame, long side along x, own offset: wood grain along every board, no two boards alike)
 Models: patina inspect model.glb lists the parts (names for --map), their sizes and heights in metres.
+  apply --check (patina_apply "write": false) reports and previews without writing: use it while tuning.
 Apply: patina apply model.glb --map Part=file.pat (node, mesh or material name; * = every other part)
   Writes out.glb and out_preview.png: the textured model from two sides, and (with layers) the same views with
   each layer in a colour the report names. Look at it. Report per part: triangles and separate pieces; "% of the
   texture used" (UV space filled); px/m = texture pixels per metre of surface, of the bake (--size, default
-  1024) and of the material (chosen to keep up, 1024 or 2048; --material-size to force); each layer as
+  1024) and of the material (enough for up to 1024 px/m, a texel about 1 mm: 1024 or 2048 px; --material-size to force); each layer as
   "kind by words": its mask averaged over the part's surface ("covers 25%" = a quarter of its area).
 Report: colour brightness/saturation/validity, roughness, metal, height, seam score, layer coverage, checks.
 Strict (default): errors (albedo outside sRGB 30..240 on >10%, part-metal on >25%, seam >3) write nothing, exit 3.

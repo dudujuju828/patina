@@ -55,6 +55,9 @@ pub struct Cache {
     /// key -> (value, layer log it produced, last run that used it)
     map: HashMap<u64, (Value, Option<(String, f32)>, u64)>,
     cells: HashMap<u64, (Arc<noise::CellGrid>, u64)>,
+    /// Per-texel maps worked out from a model (sheltered), keyed by the model's bytes, the part, the
+    /// bake size and the word's parameter: an unchanged model never casts its rays twice.
+    maps: HashMap<u64, (Arc<Vec<f32>>, u64)>,
     bytes: usize,
     run: u64,
     pub hits: usize,
@@ -73,12 +76,28 @@ impl Cache {
         let keep = self.run - 1;
         self.map.retain(|_, e| e.2 >= keep);
         self.cells.retain(|_, e| e.1 >= keep);
-        self.bytes = self.map.values().map(|e| value_bytes(&e.0)).sum::<usize>() + self.cells.values().map(|c| c.0.f1.len() * 12).sum::<usize>();
+        self.maps.retain(|_, e| e.1 >= keep);
+        self.bytes = self.map.values().map(|e| value_bytes(&e.0)).sum::<usize>()
+            + self.cells.values().map(|c| c.0.f1.len() * 12).sum::<usize>()
+            + self.maps.values().map(|m| m.0.len() * 4).sum::<usize>();
         if self.bytes > budget {
             self.map.clear();
             self.cells.clear();
+            self.maps.clear();
             self.bytes = 0;
         }
+    }
+    /// A per-texel model map computed by an earlier run, if there is one.
+    pub fn model_map(&mut self, key: u64) -> Option<Arc<Vec<f32>>> {
+        let run = self.run;
+        self.maps.get_mut(&key).map(|e| {
+            e.1 = run;
+            e.0.clone()
+        })
+    }
+    pub fn keep_model_map(&mut self, key: u64, m: Arc<Vec<f32>>) {
+        self.bytes += m.len() * 4;
+        self.maps.insert(key, (m, self.run));
     }
     pub fn bytes(&self) -> usize {
         self.bytes

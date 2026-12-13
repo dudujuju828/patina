@@ -21,8 +21,10 @@ machine: use those. Otherwise use them from PATH; failing that, release builds i
 (`<repo>/target/release/sculta(.exe)`, `patina(.exe)`). If none is there, ask the user where they are
 rather than installing anything.
 
-Both have MCP servers (`sculta-mcp`, `patina serve`); the CLI commands below work the same and are
-what this skill uses.
+Both have MCP servers (`sculta-mcp`, `patina serve`). The CLI commands below always work. If the
+`patina_apply` tool is available, prefer it for the texturing loop in step 3: it keeps the model's
+geometry and the materials' unchanged steps between calls, returns the preview as an image, and with
+`"write": false` only reports, so each adjustment comes back in a few hundred milliseconds.
 
 ## 0. Before starting
 
@@ -123,7 +125,8 @@ Fix and re-run until it is right. Shape problems are cheaper to fix now than aft
    rust or wear landed. Check it against the brief: right places, right amount, grain direction,
    colours that read as the material.
 5. Adjust and re-apply. Most fixes are one number: a `cover` share, a word's width, a noise scale.
-   An apply takes well under a second, so iterate until it is right, typically in 2 to 5 applies.
+   While tuning, add `--check` (or pass `"write": false` to `patina_apply`): the same report and
+   preview, without writing the model. Iterate until it is right, typically in 2 to 5 applies.
 
 If a script is refused (exit 3), the report says which check failed and why; fix the material
 rather than switching off strict mode.

@@ -41,6 +41,8 @@ pub struct ApplyJob {
     pub preview: bool,
     /// Also render one catalogue picture of it (plain background, one view, 1024 px).
     pub picture: bool,
+    /// Write the textured model. Without it, apply only reports (and previews): the fast loop.
+    pub write: bool,
 }
 
 pub struct PartResult {
@@ -58,6 +60,8 @@ pub struct PartResult {
 }
 
 pub struct ApplyResult {
+    /// Whether the model was written.
+    pub wrote: bool,
     pub parts: Vec<PartResult>,
     pub unmatched: Vec<String>,
     pub warnings: Vec<String>,
@@ -92,8 +96,11 @@ impl Preview {
 impl ApplyResult {
     pub fn text(&self, out: &std::path::Path) -> String {
         let total: f64 = self.ms.iter().sum();
-        let mut s =
-            format!("OK [evaluate {:.1}ms, bake {:.1}ms, encode {:.1}ms, write {:.1}ms = {total:.1}ms] wrote {}\n", self.ms[0], self.ms[1], self.ms[2], self.ms[3], out.display());
+        let mut s = if self.wrote {
+            format!("OK [evaluate {:.1}ms, bake {:.1}ms, encode {:.1}ms, write {:.1}ms = {total:.1}ms] wrote {}\n", self.ms[0], self.ms[1], self.ms[2], self.ms[3], out.display())
+        } else {
+            format!("OK [evaluate {:.1}ms, bake {:.1}ms = {total:.1}ms] checked; nothing written (drop --check to write the model)\n", self.ms[0], self.ms[1])
+        };
         for p in &self.parts {
             s += &format!(
                 "- {} <- {} ({}): {} triangles in {} piece{}, {:.0}% of the texture used, {:.0} px/m (material {:.0} px/m)\n",
@@ -532,7 +539,7 @@ struct Geo {
     tri_feat_start: Vec<u32>,
     tri_feat: Vec<u32>,
     /// sheltered() per texel, for each distance asked for (distance bits, values).
-    shelter: Vec<(u32, Vec<f32>)>,
+    shelter: Vec<(u32, Arc<Vec<f32>>)>,
 }
 
 /// Eigenvectors of a symmetric 3x3 matrix (Jacobi), sorted by eigenvalue, largest first.
@@ -733,6 +740,8 @@ struct Baked {
     view: Option<crate::view::ViewPart>,
     /// Things to tell the user about this part's bake.
     notes: Vec<String>,
+    /// Model maps this bake had to compute, for the cache.
+    fresh: Vec<(u64, Arc<Vec<f32>>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -834,7 +843,9 @@ fn shelter_map(r: usize, covered: &[bool], geom: &(dyn Fn(usize) -> ([f32; 3], [
     // Every texel: a smooth blend of the samples in the 3×3 blocks around it that lie close by on the
     // surface and face the same way, so values never leak across UV seams or round sharp corners.
     let sigma2 = (dist * 0.2).max(1e-3).powi(2);
-    par::map_grain(r * r, 2048, |o| {
+    let fallbacks = std::sync::atomic::AtomicUsize::new(0);
+    let t_blend = Instant::now();
+    let out = par::map_grain(r * r, 2048, |o| {
         if !covered[o] {
             return 0.0;
         }
@@ -855,13 +866,40 @@ fn shelter_map(r: usize, covered: &[bool], geom: &(dyn Fn(usize) -> ([f32; 3], [
         if wsum > 0.02 {
             sum / wsum
         } else {
+            fallbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             shelter_at(bvh, &dirs, p, n, dist, spin(o))
         }
-    })
+    });
+    if std::env::var("PATINA_TIMING").is_ok() {
+        eprintln!(
+            "    sheltered({dist}): block {k}, {} samples, {} fallback texels, blend {:.1}ms",
+            samples.iter().filter(|s| s.is_some()).count(),
+            fallbacks.into_inner(),
+            t_blend.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    out
+}
+
+/// The key of a model map (see `Cache::model_map`): the part's key, the bake size and the parameter.
+fn map_key(part_key: u64, r: usize, param: f32) -> u64 {
+    crate::eval::mix(crate::eval::mix(part_key, r as u64), param.to_bits() as u64)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, ymin: f32, scene: Option<&crate::bvh::Bvh>, want_view: bool) -> Result<Baked, String> {
+fn bake(
+    g: &Glb,
+    prim: &Json,
+    world: &Mat4,
+    sh: &Shader,
+    r: usize,
+    part: &str,
+    ymin: f32,
+    scene: Option<&crate::bvh::Bvh>,
+    want_view: bool,
+    part_key: u64,
+    known: &std::collections::HashMap<u64, Arc<Vec<f32>>>,
+) -> Result<Baked, String> {
     let attrs = prim.get("attributes").ok_or("primitive has no attributes")?;
     let acc = |k: &str| attrs.get(k).and_then(|v| v.num()).map(|v| v as usize);
     if prim.get("mode").and_then(|m| m.num()).unwrap_or(4.0) != 4.0 {
@@ -1045,6 +1083,7 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, y
     // What the words and frames need from the geometry.
     let t_g = Instant::now();
     let want_feats = sh.words.iter().any(|w| matches!(w, Word::Edge | Word::Crevice));
+    let mut fresh = Vec::new();
     let mut geo = build_geo(&p, &idx, ymin, sh.pieces, want_feats);
     if let (Some(bvh), false) = (scene, sh.shelter.is_empty()) {
         let covered: Vec<bool> = texel_tri.iter().map(|&t| t != u32::MAX).collect();
@@ -1057,7 +1096,16 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, y
             (mixv(p[k[0]], p[k[1]], p[k[2]]), norm(mixv(n[k[0]], n[k[1]], n[k[2]])))
         };
         for &d in &sh.shelter {
-            geo.shelter.push((d.to_bits(), shelter_map(r, &covered, &geom, bvh, d)));
+            let key = map_key(part_key, r, d);
+            let m = match known.get(&key) {
+                Some(m) => m.clone(),
+                None => {
+                    let m = Arc::new(shelter_map(r, &covered, &geom, bvh, d));
+                    fresh.push((key, m.clone()));
+                    m
+                }
+            };
+            geo.shelter.push((d.to_bits(), m));
         }
     }
     let geo_ms = t_g.elapsed().as_secs_f64() * 1000.0;
@@ -1266,6 +1314,7 @@ fn bake(g: &Glb, prim: &Json, world: &Mat4, sh: &Shader, r: usize, part: &str, y
         labels: sh.slots.clone(),
     });
     Ok(Baked {
+        fresh,
         albedo,
         orm,
         normal: nrm,
@@ -1367,6 +1416,10 @@ pub fn inspect(path: &std::path::Path, json: bool) -> Result<String, String> {
     }
     Ok(s)
 }
+
+/// Material detail that is enough for any game asset: 1024 px/m, a texel about 1 mm across (the usual
+/// first-person texel density). Parts baked denser than this get no sharper material.
+const ENOUGH_PX_PER_M: f32 = 1024.0;
 
 /// Texture pixels per metre per pixel of bake size: sqrt(UV area / surface area); 0 if unknown.
 fn uv_density(g: &Glb, prim: &Json, world: &Mat4) -> f32 {
@@ -1477,18 +1530,31 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
             .filter(|t| job.maps[t.map].label == m.label || t.map == mi)
             .map(|t| uv_density(&g, &meshes[t.mesh].get("primitives").unwrap().arr()[t.prim], &t.world) * job.size as f32)
             .fold(0.0f32, f32::max);
-        let pick = |tile: f32| if job.material_size > 0 { job.material_size } else { ((density * tile).ceil() as usize).next_power_of_two().clamp(1024, 2048) };
+        // A material needs no more than ENOUGH_PX_PER_M, however densely a small part is baked.
+        let want = density.min(ENOUGH_PX_PER_M);
+        let pick = |tile: f32| if job.material_size > 0 { job.material_size } else { ((want * tile / 1.5).ceil() as usize).next_power_of_two().clamp(1024, 2048) };
         let mut size = pick(1.0);
         let mut ev = engine::evaluate(&m.src, size, 1.0, cache).map_err(|e| format!("{}: {e}", m.label))?;
         if pick(ev.tile) != size {
             size = pick(ev.tile);
             ev = engine::evaluate(&m.src, size, 1.0, cache).map_err(|e| format!("{}: {e}", m.label))?;
         }
+        let t_rep = Instant::now();
         let rep = report::build(&ev.mat, size, &ev.layers);
+        let rep_ms = t_rep.elapsed().as_secs_f64() * 1000.0;
         if job.strict && rep.has_errors() {
             return Err(format!("{} was refused by the strict checks, so nothing was written:\n{}", m.label, rep.text()));
         }
+        let t_sh = Instant::now();
         evs.push(Shader::new(&ev, &m.label, size));
+        if std::env::var("PATINA_TIMING").is_ok() {
+            eprintln!(
+                "  {}: {size}px, evaluate {:.1}ms, checks {rep_ms:.1}ms, shader {:.1}ms",
+                m.label,
+                (t_rep - t_e).as_secs_f64() * 1000.0,
+                t_sh.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
     let eval_ms = t_e.elapsed().as_secs_f64() * 1000.0;
     let t1 = Instant::now();
@@ -1529,16 +1595,44 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
     if std::env::var("PATINA_TIMING").is_ok() && scene.is_some() {
         eprintln!("  scene for sheltered(): {:.1}ms", t_scene.elapsed().as_secs_f64() * 1000.0);
     }
+    // Model maps from earlier runs (a resident server keeps them): keyed by the model's bytes.
+    let model_key = {
+        let mut h = crate::eval::hstr(&g.json.dump());
+        for c in g.bin.chunks(8) {
+            let mut b = [0u8; 8];
+            b[..c.len()].copy_from_slice(c);
+            h = crate::eval::mix(h, u64::from_le_bytes(b));
+        }
+        h
+    };
+    let part_keys: Vec<u64> = tasks
+        .iter()
+        .map(|t| {
+            let w = t.world.iter().fold(crate::eval::mix(t.mesh as u64, t.prim as u64), |h, x| crate::eval::mix(h, x.to_bits() as u64));
+            crate::eval::mix(model_key, w)
+        })
+        .collect();
+    let mut known = std::collections::HashMap::new();
+    for (t, &pk) in tasks.iter().zip(&part_keys) {
+        let ev = evs.iter().find(|e| e.label == job.maps[t.map].label).unwrap();
+        for &d in &ev.shelter {
+            let k = map_key(pk, job.size, d);
+            if let Some(m) = cache.model_map(k) {
+                known.insert(k, m);
+            }
+        }
+    }
     // Bake every part at once (each bake also splits its own work across the pool).
     let results: Vec<Result<Baked, String>> = std::thread::scope(|sc| {
         let hs: Vec<_> = tasks
             .iter()
             .map(|t| {
-                let (g, meshes, evs, scene) = (&g, &meshes, &evs, &scene);
+                let (g, meshes, evs, scene, known) = (&g, &meshes, &evs, &scene, &known);
+                let pk = part_keys[tasks.iter().position(|x| std::ptr::eq(x, t)).unwrap()];
                 sc.spawn(move || {
                     let prim = &meshes[t.mesh].get("primitives").unwrap().arr()[t.prim];
                     let ev = evs.iter().find(|e| e.label == job.maps[t.map].label).unwrap();
-                    bake(g, prim, &t.world, ev, job.size, &t.name, ymin, scene.as_ref(), job.preview || job.picture)
+                    bake(g, prim, &t.world, ev, job.size, &t.name, ymin, scene.as_ref(), job.preview || job.picture, pk, known)
                 })
             })
             .collect();
@@ -1555,18 +1649,21 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
             warnings.push(format!("{}: UV islands overlap on {:.0}% of the texture, so those surfaces share texture; unwrap it without overlaps", t.name, b.overlap * 100.0));
         }
         let mat_px = ev.flat.rough.len().isqrt() as f32 / ev.tile;
-        // Past ~1500 px/m a material texel is under 0.7 mm: small parts bake denser than that (their
-        // few UVs get the whole bake), and forcing a bigger material for them only costs time.
-        if b.px_per_m > mat_px * 1.5 && mat_px < 1500.0 {
+        // Small parts bake denser than any material needs (their few UVs get the whole bake): softness
+        // is measured against what can be seen, not against the bake.
+        if b.px_per_m.min(ENOUGH_PX_PER_M) > mat_px * 1.5 {
             warnings.push(format!(
                 "{}: the bake has {:.0} px/m but the material only {:.0} px/m, so it will look soft; pass --material-size {} (or lower --size)",
                 t.name,
                 b.px_per_m,
                 mat_px,
-                ((b.px_per_m * ev.tile) as usize).next_power_of_two().min(8192)
+                ((b.px_per_m.min(ENOUGH_PX_PER_M) * ev.tile / 1.5).ceil() as usize).next_power_of_two().min(8192)
             ));
         }
         warnings.extend(b.notes.iter().cloned());
+        for (k, m) in &b.fresh {
+            cache.keep_model_map(*k, m.clone());
+        }
         baked.push(b);
     }
     let bake_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -1587,10 +1684,14 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
     // Encode every texture at once.
     let t2 = Instant::now();
     let r = job.size;
-    let pngs: Vec<Vec<u8>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = baked.iter().flat_map(|b| [&b.albedo, &b.orm, &b.normal]).map(|px| sc.spawn(move || png::encode(r, r, 3, false, px, job.compress))).collect();
-        hs.into_iter().map(|h| h.join().expect("encoder panicked")).collect()
-    });
+    let pngs: Vec<Vec<u8>> = if !job.write {
+        Vec::new()
+    } else {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = baked.iter().flat_map(|b| [&b.albedo, &b.orm, &b.normal]).map(|px| sc.spawn(move || png::encode(r, r, 3, false, px, job.compress))).collect();
+            hs.into_iter().map(|h| h.join().expect("encoder panicked")).collect()
+        })
+    };
     let encode_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
     let t3 = Instant::now();
@@ -1601,36 +1702,42 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
     };
     let mut parts = Vec::new();
     for (ti, t) in tasks.iter().enumerate() {
-        let mut tex = [0usize; 3];
-        for (k, suffix) in ["albedo", "orm", "normal"].iter().enumerate() {
-            let view = g.add_view(&pngs[ti * 3 + k]);
-            let images = g.json.arr_mut("images");
-            images.push(Json::obj(vec![("name", Json::Str(format!("{}_{suffix}", t.name))), ("mimeType", Json::Str("image/png".into())), ("bufferView", Json::Num(view as f64))]));
-            let img = images.len() - 1;
-            let textures = g.json.arr_mut("textures");
-            textures.push(Json::obj(vec![("source", Json::Num(img as f64)), ("sampler", Json::Num(sampler as f64))]));
-            tex[k] = textures.len() - 1;
-        }
         let ev = evs.iter().find(|e| e.label == job.maps[t.map].label).unwrap();
-        let mats = g.json.arr_mut("materials");
-        mats.push(Json::obj(vec![
-            ("name", Json::Str(format!("{} (patina: {})", t.name, job.maps[t.map].label))),
-            (
-                "pbrMetallicRoughness",
-                Json::obj(vec![
-                    ("baseColorTexture", Json::obj(vec![("index", Json::Num(tex[0] as f64))])),
-                    ("metallicRoughnessTexture", Json::obj(vec![("index", Json::Num(tex[1] as f64))])),
-                    ("metallicFactor", Json::Num(1.0)),
-                    ("roughnessFactor", Json::Num(1.0)),
-                ]),
-            ),
-            ("normalTexture", Json::obj(vec![("index", Json::Num(tex[2] as f64))])),
-        ]));
-        let new_mat = mats.len() - 1;
-        let meshes = g.json.get_mut("meshes").unwrap();
-        if let Json::Arr(ms) = meshes {
-            if let Some(Json::Arr(ps)) = ms[t.mesh].get_mut("primitives") {
-                ps[t.prim].set("material", Json::Num(new_mat as f64));
+        if job.write {
+            let mut tex = [0usize; 3];
+            for (k, suffix) in ["albedo", "orm", "normal"].iter().enumerate() {
+                let view = g.add_view(&pngs[ti * 3 + k]);
+                let images = g.json.arr_mut("images");
+                images.push(Json::obj(vec![
+                    ("name", Json::Str(format!("{}_{suffix}", t.name))),
+                    ("mimeType", Json::Str("image/png".into())),
+                    ("bufferView", Json::Num(view as f64)),
+                ]));
+                let img = images.len() - 1;
+                let textures = g.json.arr_mut("textures");
+                textures.push(Json::obj(vec![("source", Json::Num(img as f64)), ("sampler", Json::Num(sampler as f64))]));
+                tex[k] = textures.len() - 1;
+            }
+            let mats = g.json.arr_mut("materials");
+            mats.push(Json::obj(vec![
+                ("name", Json::Str(format!("{} (patina: {})", t.name, job.maps[t.map].label))),
+                (
+                    "pbrMetallicRoughness",
+                    Json::obj(vec![
+                        ("baseColorTexture", Json::obj(vec![("index", Json::Num(tex[0] as f64))])),
+                        ("metallicRoughnessTexture", Json::obj(vec![("index", Json::Num(tex[1] as f64))])),
+                        ("metallicFactor", Json::Num(1.0)),
+                        ("roughnessFactor", Json::Num(1.0)),
+                    ]),
+                ),
+                ("normalTexture", Json::obj(vec![("index", Json::Num(tex[2] as f64))])),
+            ]));
+            let new_mat = mats.len() - 1;
+            let meshes = g.json.get_mut("meshes").unwrap();
+            if let Json::Arr(ms) = meshes {
+                if let Some(Json::Arr(ps)) = ms[t.mesh].get_mut("primitives") {
+                    ps[t.prim].set("material", Json::Num(new_mat as f64));
+                }
             }
         }
         let b = &baked[ti];
@@ -1650,9 +1757,11 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
         let gen = asset.get("generator").and_then(|x| x.str()).unwrap_or("").to_string();
         asset.set("generator", Json::Str(if gen.is_empty() { "patina".into() } else { format!("{gen} + patina") }));
     }
-    gltf::write(&job.out, &g)?;
+    if job.write {
+        gltf::write(&job.out, &g)?;
+    }
     let write_ms = t3.elapsed().as_secs_f64() * 1000.0;
-    Ok(ApplyResult { parts, unmatched, warnings, ms: [eval_ms, bake_ms, encode_ms, write_ms], preview, preview_path: None, picture_path: None })
+    Ok(ApplyResult { wrote: job.write, parts, unmatched, warnings, ms: [eval_ms, bake_ms, encode_ms, write_ms], preview, preview_path: None, picture_path: None })
 }
 
 #[cfg(test)]
@@ -1726,6 +1835,7 @@ mod tests {
             compress: true,
             preview: true,
             picture: true,
+            write: true,
         };
         let r = apply(&job, &mut Cache::default()).unwrap();
         assert_eq!(r.parts.len(), 1);
@@ -1760,6 +1870,7 @@ mod tests {
             compress: true,
             preview: false,
             picture: false,
+            write: true,
         };
         let e = apply(&bad, &mut Cache::default()).err().unwrap();
         assert!(e.contains("Box") && e.contains("BoxMesh"), "{e}");
@@ -1780,10 +1891,40 @@ mod tests {
             compress: false,
             preview: false,
             picture: false,
+            write: true,
         };
         let r = apply(&job, &mut Cache::default()).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         r
+    }
+
+    #[test]
+    fn a_warm_cache_gives_the_same_model() {
+        // The second apply reuses the model's sheltered() map and the material's steps; the written
+        // model must not change by a byte. A check-only apply writes nothing.
+        let dir = std::env::temp_dir().join(format!("patina_warm_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        cube_glb(&dir.join("cube.glb"));
+        let job = |out: &str, write: bool| ApplyJob {
+            model: dir.join("cube.glb"),
+            out: dir.join(out),
+            maps: vec![PartMap { part: "Box".into(), src: "out = stone() | layer(moss(), cover(sheltered(0.3) + up(), 0.3))".into(), label: "t".into() }],
+            size: 96,
+            material_size: 64,
+            strict: true,
+            compress: false,
+            preview: true,
+            picture: false,
+            write,
+        };
+        let mut cache = Cache::default();
+        apply(&job("cold.glb", true), &mut cache).unwrap();
+        let r = apply(&job("check.glb", false), &mut cache).unwrap();
+        assert!(!r.wrote && !dir.join("check.glb").exists() && r.preview.is_some());
+        assert!(r.text(&dir.join("check.glb")).contains("nothing written"));
+        apply(&job("warm.glb", true), &mut cache).unwrap();
+        assert_eq!(std::fs::read(dir.join("cold.glb")).unwrap(), std::fs::read(dir.join("warm.glb")).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1848,6 +1989,7 @@ mod tests {
             compress: false,
             preview: true,
             picture: true,
+            write: true,
         };
         let r = apply(&job, &mut Cache::default()).unwrap();
         let pv = r.preview.expect("a preview");
@@ -1963,6 +2105,7 @@ mod tests {
                 compress: false,
                 preview: false,
                 picture: false,
+                write: true,
             };
             let t = Instant::now();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(&job, &mut cache))) {
