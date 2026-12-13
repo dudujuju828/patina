@@ -43,6 +43,9 @@ pub struct ApplyJob {
     pub picture: bool,
     /// Write the textured model. Without it, apply only reports (and previews): the fast loop.
     pub write: bool,
+    /// Bake ambient occlusion into the ORM texture's red channel, seen out to this many metres:
+    /// negative = a distance chosen from the model's size, 0 = none.
+    pub ao: f32,
 }
 
 pub struct PartResult {
@@ -62,6 +65,8 @@ pub struct PartResult {
 pub struct ApplyResult {
     /// Whether the model was written.
     pub wrote: bool,
+    /// The distance ambient occlusion was baked out to (0 = none).
+    pub ao: f32,
     pub parts: Vec<PartResult>,
     pub unmatched: Vec<String>,
     pub warnings: Vec<String>,
@@ -121,6 +126,9 @@ impl ApplyResult {
         if !self.unmatched.is_empty() {
             s += &format!("- unchanged (no --map matched): {}\n", self.unmatched.join(", "));
         }
+        if self.ao > 0.0 {
+            s += &format!("- ambient occlusion baked into each part's ORM texture, seeing {} m (--ao M to change, --no-ao for none)\n", self.ao);
+        }
         if let Some(p) = &self.picture_path {
             s += &format!("- picture {}: the model alone, one view, plain background\n", p.display().to_string().replace('\\', "/"));
         }
@@ -165,6 +173,7 @@ impl ApplyResult {
         Json::obj(vec![
             ("ok", Json::Bool(true)),
             ("out", Json::Str(out.display().to_string().replace('\\', "/"))),
+            ("ao_m", Json::Num(self.ao as f64)),
             ("parts", Json::Arr(parts)),
             ("unmatched", Json::Arr(self.unmatched.iter().map(|u| Json::Str(u.clone())).collect())),
             ("warnings", Json::Arr(self.warnings.iter().map(|u| Json::Str(u.clone())).collect())),
@@ -742,6 +751,8 @@ struct Baked {
     notes: Vec<String>,
     /// Model maps this bake had to compute, for the cache.
     fresh: Vec<(u64, Arc<Vec<f32>>)>,
+    /// Whether the ORM's red channel holds baked ambient occlusion.
+    occlusion: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -899,6 +910,7 @@ fn bake(
     want_view: bool,
     part_key: u64,
     known: &std::collections::HashMap<u64, Arc<Vec<f32>>>,
+    ao: f32,
 ) -> Result<Baked, String> {
     let attrs = prim.get("attributes").ok_or("primitive has no attributes")?;
     let acc = |k: &str| attrs.get(k).and_then(|v| v.num()).map(|v| v as usize);
@@ -1085,7 +1097,8 @@ fn bake(
     let want_feats = sh.words.iter().any(|w| matches!(w, Word::Edge | Word::Crevice));
     let mut fresh = Vec::new();
     let mut geo = build_geo(&p, &idx, ymin, sh.pieces, want_feats);
-    if let (Some(bvh), false) = (scene, sh.shelter.is_empty()) {
+    let mut ao_map: Option<Arc<Vec<f32>>> = None;
+    if let (Some(bvh), true) = (scene, !sh.shelter.is_empty() || ao > 0.0) {
         let covered: Vec<bool> = texel_tri.iter().map(|&t| t != u32::MAX).collect();
         let geom = |o: usize| {
             let t = texel_tri[o] as usize;
@@ -1095,7 +1108,12 @@ fn bake(
             let mixv = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| [a[0] * w0 + b[0] * w1 + c[0] * w2, a[1] * w0 + b[1] * w1 + c[1] * w2, a[2] * w0 + b[2] * w1 + c[2] * w2];
             (mixv(p[k[0]], p[k[1]], p[k[2]]), norm(mixv(n[k[0]], n[k[1]], n[k[2]])))
         };
-        for &d in &sh.shelter {
+        // Ambient occlusion is the same measure as sheltered(): how much of the sky the model hides.
+        let mut dists = sh.shelter.clone();
+        if ao > 0.0 && !dists.contains(&ao) {
+            dists.push(ao);
+        }
+        for &d in &dists {
             let key = map_key(part_key, r, d);
             let m = match known.get(&key) {
                 Some(m) => m.clone(),
@@ -1105,7 +1123,12 @@ fn bake(
                     m
                 }
             };
-            geo.shelter.push((d.to_bits(), m));
+            if d == ao {
+                ao_map = Some(m.clone());
+            }
+            if sh.shelter.contains(&d) {
+                geo.shelter.push((d.to_bits(), m));
+            }
         }
     }
     let geo_ms = t_g.elapsed().as_secs_f64() * 1000.0;
@@ -1220,7 +1243,7 @@ fn bake(
                             *ap.0.add(o * 3 + ch) = sd.col[ch];
                             *np.0.add(o * 3 + ch) = ts[ch] * 0.5 + 0.5;
                         }
-                        *op.0.add(o * 3) = 1.0;
+                        *op.0.add(o * 3) = ao_map.as_ref().map_or(1.0, |m| 1.0 - m[o]);
                         *op.0.add(o * 3 + 1) = sd.rough;
                         *op.0.add(o * 3 + 2) = sd.metal;
                     }
@@ -1314,6 +1337,7 @@ fn bake(
         labels: sh.slots.clone(),
     });
     Ok(Baked {
+        occlusion: ao_map.is_some(),
         fresh,
         albedo,
         orm,
@@ -1561,15 +1585,28 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
 
     // The model's lowest point, for near_ground().
     let mut ymin = f32::MAX;
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for t in &tasks {
         let prim = &meshes[t.mesh].get("primitives").unwrap().arr()[t.prim];
         for q in world_positions(&g, prim, &t.world)? {
             ymin = ymin.min(q[1]);
+            for k in 0..3 {
+                lo[k] = lo[k].min(q[k]);
+                hi[k] = hi[k].max(q[k]);
+            }
         }
     }
+    // Ambient occlusion out to a twentieth of the model's size (2 cm to 50 cm) unless told otherwise.
+    let ao = if job.ao < 0.0 {
+        let d = sub(hi, lo);
+        let diag = if lo[0] <= hi[0] { dot(d, d).sqrt() } else { 1.0 };
+        ((diag * 0.05 * 1000.0).round() / 1000.0).clamp(0.02, 0.5)
+    } else {
+        job.ao
+    };
     // Occlusion rays see the whole model (every node, matched or not), built only if a script asks.
     let t_scene = Instant::now();
-    let scene = if evs.iter().any(|e| !e.shelter.is_empty()) {
+    let scene = if ao > 0.0 || evs.iter().any(|e| !e.shelter.is_empty()) {
         let mut tris = Vec::new();
         for (_, mi, world) in &instances {
             for prim in meshes.get(*mi).and_then(|m| m.get("primitives")).map(|p| p.arr().to_vec()).unwrap_or_default() {
@@ -1615,7 +1652,7 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
     let mut known = std::collections::HashMap::new();
     for (t, &pk) in tasks.iter().zip(&part_keys) {
         let ev = evs.iter().find(|e| e.label == job.maps[t.map].label).unwrap();
-        for &d in &ev.shelter {
+        for &d in ev.shelter.iter().chain(std::iter::once(&ao).filter(|&&a| a > 0.0)) {
             let k = map_key(pk, job.size, d);
             if let Some(m) = cache.model_map(k) {
                 known.insert(k, m);
@@ -1632,7 +1669,7 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
                 sc.spawn(move || {
                     let prim = &meshes[t.mesh].get("primitives").unwrap().arr()[t.prim];
                     let ev = evs.iter().find(|e| e.label == job.maps[t.map].label).unwrap();
-                    bake(g, prim, &t.world, ev, job.size, &t.name, ymin, scene.as_ref(), job.preview || job.picture, pk, known)
+                    bake(g, prim, &t.world, ev, job.size, &t.name, ymin, scene.as_ref(), job.preview || job.picture, pk, known, ao)
                 })
             })
             .collect();
@@ -1732,6 +1769,11 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
                 ),
                 ("normalTexture", Json::obj(vec![("index", Json::Num(tex[2] as f64))])),
             ]));
+            if baked[ti].occlusion {
+                if let Some(m) = mats.last_mut() {
+                    m.set("occlusionTexture", Json::obj(vec![("index", Json::Num(tex[1] as f64))]));
+                }
+            }
             let new_mat = mats.len() - 1;
             let meshes = g.json.get_mut("meshes").unwrap();
             if let Json::Arr(ms) = meshes {
@@ -1761,7 +1803,7 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
         gltf::write(&job.out, &g)?;
     }
     let write_ms = t3.elapsed().as_secs_f64() * 1000.0;
-    Ok(ApplyResult { wrote: job.write, parts, unmatched, warnings, ms: [eval_ms, bake_ms, encode_ms, write_ms], preview, preview_path: None, picture_path: None })
+    Ok(ApplyResult { wrote: job.write, ao, parts, unmatched, warnings, ms: [eval_ms, bake_ms, encode_ms, write_ms], preview, preview_path: None, picture_path: None })
 }
 
 #[cfg(test)]
@@ -1836,6 +1878,7 @@ mod tests {
             preview: true,
             picture: true,
             write: true,
+            ao: 0.0,
         };
         let r = apply(&job, &mut Cache::default()).unwrap();
         assert_eq!(r.parts.len(), 1);
@@ -1871,6 +1914,7 @@ mod tests {
             preview: false,
             picture: false,
             write: true,
+            ao: 0.0,
         };
         let e = apply(&bad, &mut Cache::default()).err().unwrap();
         assert!(e.contains("Box") && e.contains("BoxMesh"), "{e}");
@@ -1892,6 +1936,7 @@ mod tests {
             preview: false,
             picture: false,
             write: true,
+            ao: 0.0,
         };
         let r = apply(&job, &mut Cache::default()).unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -1916,6 +1961,7 @@ mod tests {
             preview: true,
             picture: false,
             write,
+            ao: -1.0,
         };
         let mut cache = Cache::default();
         apply(&job("cold.glb", true), &mut cache).unwrap();
@@ -1924,6 +1970,13 @@ mod tests {
         assert!(r.text(&dir.join("check.glb")).contains("nothing written"));
         apply(&job("warm.glb", true), &mut cache).unwrap();
         assert_eq!(std::fs::read(dir.join("cold.glb")).unwrap(), std::fs::read(dir.join("warm.glb")).unwrap());
+        // Ambient occlusion is on by default: the material points its occlusion at the ORM texture.
+        let g = gltf::read(&dir.join("warm.glb")).unwrap();
+        let m = g.json.get("materials").unwrap().arr().last().unwrap().clone();
+        assert_eq!(
+            m.get("occlusionTexture").and_then(|o| o.get("index")).and_then(|i| i.num()),
+            m.get("pbrMetallicRoughness").and_then(|p| p.get("metallicRoughnessTexture")).and_then(|t| t.get("index")).and_then(|i| i.num())
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1990,6 +2043,7 @@ mod tests {
             preview: true,
             picture: true,
             write: true,
+            ao: 0.0,
         };
         let r = apply(&job, &mut Cache::default()).unwrap();
         let pv = r.preview.expect("a preview");
@@ -2103,9 +2157,10 @@ mod tests {
                 material_size: 32,
                 strict: true,
                 compress: false,
-                preview: false,
+                preview: true,
                 picture: false,
                 write: true,
+                ao: -1.0,
             };
             let t = Instant::now();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply(&job, &mut cache))) {

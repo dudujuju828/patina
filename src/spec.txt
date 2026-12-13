@@ -39,6 +39,7 @@ Surface words, measured on the model by `patina apply` (elsewhere they read 0, p
   piece in its own frame, long side along x, own offset: wood grain along every board, no two boards alike)
 Models: patina inspect model.glb lists the parts (names for --map), their sizes and heights in metres.
   apply --check (patina_apply "write": false) reports and previews without writing: use it while tuning.
+  Ambient occlusion is baked into each ORM texture's red channel (--ao M sets how far it sees, --no-ao: none).
 Apply: patina apply model.glb --map Part=file.pat (node, mesh or material name; * = every other part)
   Writes out.glb and out_preview.png: the textured model from two sides, and (with layers) the same views with
   each layer in a colour the report names. Look at it. Report per part: triangles and separate pieces; "% of the

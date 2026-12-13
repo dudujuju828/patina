@@ -2,6 +2,18 @@
 
 Progress against [ideal.md](ideal.md). Newest first.
 
+## 0.7.0 — baked occlusion, and a direction (13 December 2026)
+
+- [x] **Baked ambient occlusion** in each ORM texture's red channel, with glTF's `occlusionTexture`
+      pointing at it: the same rays as `sheltered()` (and the same cache), out to a twentieth of the
+      model's size by default (`--ao M`, `--no-ao`). Every texturing tool delivers this; Patina wrote a
+      blank channel before.
+- [x] **A research survey** of where agent texturing is going
+      ([research/procedural_texturing_2026.md](research/procedural_texturing_2026.md)): compact
+      material programs checked by a deterministic engine are what works for agents; the tool should
+      solve the numbers; no vendor offers agents a procedural texturing tool; no benchmark measures
+      material authoring. The Next list below is ranked from it.
+
 ## 0.6.0 — the fast loop (13 December 2026)
 
 An agent texturing a model applies, looks, changes a number and applies again, on the same model.
@@ -167,12 +179,24 @@ about 0.25 s.
 
 ## Next
 
-1. **Agent loop, wider**: more briefs and models, run after every release; track calls and pass rate.
-2. **Photo matching**: compare a material's maps and lit renders with a CC0 scanned material
-   (benchmark §2.1).
-3. **Mesh-aware masks**: compute orientation, curvature and occlusion on the mesh during `apply` and
-   resolve `up`, `edge`, `crevice`, `near_ground` and `along` in scripts (moss only on tops, wear on edges).
-4. **Export**: MaterialX/OpenPBR alongside the GLB material.
-5. **Hardening**: fuzz scripts and GLBs; CI on Windows, Linux and macOS.
-6. **Measured kind ranges** from a CC0 scanned library (MatSynth, ambientCG, Poly Haven).
-7. **Image-model detail layer**: accept a delit painted texture as one masked layer.
+Ranked from the [December 2026 research survey](research/procedural_texturing_2026.md):
+
+1. **Measured kind ranges** from CC0 scans (MatSynth, ambientCG, Poly Haven): albedo, roughness and
+   height spread per category, replacing the hand-set bands (the dark floor of sRGB 30 is below every
+   published reference). The same set becomes the target set for 2 and 5.
+2. **Let Patina solve the numbers**: grow `cover()` into fitting verbs that search seeds, scales,
+   colours and levels to hit stated statistics or a reference, scored by several measures at once.
+3. **Edges and crevices on smooth meshes** (curvature, not only sharp feature edges), for dense
+   meshes from generators. (Baked occlusion, the other half, shipped in 0.7.0.)
+4. **Previews and statistics per step** over MCP, and the material checks in the `apply` report.
+5. **PatinaBench**: a published harness on CC0 targets (matching, placement, edit success, attempts).
+6. **Vocabulary**: bricks, tiles, planks, weave, scatter, streaks and drips that follow gravity;
+   granite, concrete, chipped paint, fabric recipes, written as retrievable worked examples.
+7. **Engine delivery presets**: DirectX normals, mip chains, colour-space tags, `KHR_materials_*`,
+   optional KTX2.
+8. **OpenPBR / MaterialX export** next to the baked maps.
+9. **Checks under several lights** in the `apply` report.
+10. **Image-model detail layer**: a delit painted texture as one masked layer.
+
+Also: CI on Windows, Linux and macOS (the workflow is written; pushing it needs a token with the
+`workflow` scope).

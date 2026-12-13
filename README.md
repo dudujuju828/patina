@@ -82,7 +82,10 @@ own UV layout:
 - texture scale is in real metres whatever the UVs look like, and "up" in the texture is up in the
   world, so bark fissures run up the trunk;
 - normal maps are converted into each part's tangent space, so they shade correctly in any glTF
-  viewer or engine. Geometry is never changed.
+  viewer or engine. Geometry is never changed;
+- ambient occlusion is baked into the red channel of each part's ORM texture (occlusion, roughness,
+  metal: the glTF and Unreal packing) from rays against the whole model, out to a twentieth of the
+  model's size (`--ao M` to set it, `--no-ao` for none).
 
 It warns when UVs overlap or fall outside 0..1, and when the bake has more pixels per metre than the
 material (the result would look soft). A wrong part name is answered with the names the model has.

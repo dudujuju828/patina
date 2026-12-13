@@ -30,12 +30,14 @@ USAGE:
   patina eval  <file.pat|-> [--out DIR] [--size PX] [--tile M] [--json] [--no-strict] [--no-preview]
   patina check <file.pat|-> [--size PX] [--tile M] [--json]     report only, write nothing
   patina apply <model.glb> --map PART=file.pat [--map ...] [--out out.glb] [--size PX] [--material-size PX]
-               [--preview FILE.png | --no-preview] [--picture FILE.png] [--check]
+               [--preview FILE.png | --no-preview] [--picture FILE.png] [--check] [--ao M | --no-ao]
                                                                   put materials on a model's parts (by node,
                                                                   mesh or material name; * = the rest) and
                                                                   write <out>_preview.png: look at it.
                                                                   --picture: one plain catalogue view, 1024 px.
-                                                                  --check: report and preview only, write no model
+                                                                  --check: report and preview only, write no model.
+                                                                  Bakes ambient occlusion (--ao M to set how far
+                                                                  it sees, --no-ao for none)
   patina inspect <model.glb> [--json]                             the model's parts (names for --map), sizes,
                                                                   heights and whether each has UVs
   patina watch <file.pat> [--out DIR]                             re-run on every save, reusing unchanged steps
@@ -65,6 +67,7 @@ struct Opts {
     preview_path: Option<PathBuf>,
     picture: Option<PathBuf>,
     check_only: bool,
+    ao: f32,
     out_set: bool,
     size_set: bool,
 }
@@ -88,6 +91,7 @@ fn parse_args() -> Result<Opts, String> {
         preview_path: None,
         picture: None,
         check_only: false,
+        ao: -1.0,
         out_set: false,
         size_set: false,
     };
@@ -112,6 +116,14 @@ fn parse_args() -> Result<Opts, String> {
             "--strict" => o.strict = true,
             "--no-preview" => o.preview = false,
             "--check" => o.check_only = true,
+            "--no-ao" => o.ao = 0.0,
+            "--ao" => {
+                let v: f32 = args.next().ok_or("--ao needs a distance in metres")?.parse().map_err(|_| "--ao needs a distance in metres")?;
+                if !(0.001..=100.0).contains(&v) {
+                    return Err("--ao must be between 0.001 and 100 metres".into());
+                }
+                o.ao = v;
+            }
             "--picture" => o.picture = Some(PathBuf::from(args.next().ok_or("--picture needs a .png path")?)),
             "--preview" => {
                 o.preview_path = Some(PathBuf::from(args.next().ok_or("--preview needs a .png path")?));
@@ -230,6 +242,7 @@ fn run() -> Result<ExitCode, String> {
                 preview: o.preview,
                 picture: o.picture.is_some(),
                 write: !o.check_only,
+                ao: o.ao,
             };
             match apply::apply(&job, &mut eval::Cache::default()) {
                 Ok(mut r) => {
