@@ -51,3 +51,13 @@ def rust(seed=23) = material(
   rough = 0.9,
   height = noise(tile * 14, octaves=4, seed=seed + 1),
   kind = "rust")
+
+# Leaves: a mat of overlapping leaves `leaf` metres across. Each leaf is one cell with its own tone and
+# a domed surface; slightly waxy, so rougher than polished but smoother than moss.
+def leaves(leaf=0.06, seed=31, deep="#1d3512", mid="#355a1f", light="#6a8a35") = material(
+  color = (cells(tile / leaf, seed=seed) * 0.6 + noise(tile * 2, octaves=3, seed=seed + 1) * 0.4)
+    * (0.55 + 0.45 * invert(voronoi(tile / leaf, seed=seed)))
+    | ramp(deep, mid, light),
+  rough = 0.62 + noise(tile / leaf, octaves=2, seed=seed + 2) * 0.15,
+  height = invert(voronoi(tile / leaf, seed=seed)) * 0.75 + cells(tile / leaf, seed=seed) * 0.25,
+  kind = "foliage")

@@ -13,9 +13,10 @@ Field ops: invert(f) remap(f,lo,hi) levels(f,lo,hi) threshold(f,t=0.5,soft=0.05)
 Colour: ramp(f, "#c0", "#c1", ...up to 8) rgb(r,g,b)   mix works on colours too.
 Material: material(color="#808080", rough=0.5, metal=0, height=0.5, normal=1, kind="")   any channel: number or field
   layer(base, top, mask) wet(m, amount=0.5) color_of(m) rough_of(m) metal_of(m) height_of(m) mix(m1, m2, t)
-  kind enables range checks: stone moss bark plaster matte wood rust metal polished
+  kind enables range checks: stone moss bark plaster matte wood rust metal polished foliage
 Recipes (prelude): stone(scale=5,seed,dark,light,matte=0.88) moss(clump=0.03,seed,deep,lush,dry)
   bark(plate=0.08,seed,dark,light,along=4) plaster(seed,dark,light,matte=0.92) iron(seed,dark,light,polish=0.35) rust(seed)
+  leaves(leaf=0.06,seed,deep,mid,light)
 Report: colour brightness/saturation/validity, roughness, metal, height, seam score, layer coverage, checks.
 Strict (default): errors (albedo outside sRGB 30..240 on >10%, part-metal on >25%, seam >3) write nothing, exit 3.
 Example:

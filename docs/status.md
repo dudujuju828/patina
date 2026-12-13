@@ -2,6 +2,21 @@
 
 Progress against [ideal.md](ideal.md). Newest first.
 
+## 0.1.1 — first real test: texturing a Sculta tree (13 December 2026)
+
+![A stylised tree modelled in Sculta and textured with Patina, rendered in Blender: full view and a close-up of the trunk.](images/tree_textured.jpg)
+
+- [x] New `leaves(leaf=0.06)` recipe and a `foliage` kind with its own range checks; `examples/leaves.pat`.
+- [x] A basic tree modelled in Sculta (Trunk and Canopy parts) got Patina bark and leaf textures:
+      colour, packed roughness/metal and normal maps embedded in the GLB, rendered in Blender.
+- [x] Mapping that worked: bark wrapped around each branch's own axis (one texture per turn, as tall as
+      the branch is round), so plates follow every limb; leaves by box projection, one texture per metre.
+- Time from "do it" to the first render: about 1.5 minutes. Baking both textures at 1024 px: under a
+  second each. Applying them to the model: under a second. A 900 px Cycles render: about 6 seconds.
+- The step that put textures on the model was a one-off script with the tree's branches typed in. That
+  is the gap to close next: a `patina apply` command that reads the mesh (and Sculta's part names),
+  picks a projection per part, and writes the textured GLB.
+
 ## 0.1.0 — first prototype (13 December 2026)
 
 Built in one session to test the two intentions: **fast iteration** and **native to AI**.
@@ -50,7 +65,7 @@ about 0.25 s.
    attempts, tokens and pass rate (benchmark §2.6).
 2. **Photo matching**: compare a material's maps and lit renders with a CC0 scanned material
    (benchmark §2.1).
-3. **Meshes**: read a GLB (and Sculta's face tags), compute orientation, curvature and occlusion,
+3. **`patina apply`** and **meshes**: read a GLB (and Sculta's face tags), compute orientation, curvature and occlusion,
    and resolve `up`, `edge`, `crevice`, `near_ground` and `along`; triplanar projection; bake to UVs.
 4. **Export**: write maps into a GLB material, plus MaterialX/OpenPBR.
 5. **MCP server** with `eval`, `check` and `export` tools.

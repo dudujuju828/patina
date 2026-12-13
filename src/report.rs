@@ -48,6 +48,7 @@ const KINDS: &[(&str, (f32, f32), (f32, f32), bool, f32)] = &[
     ("rust", (0.7, 1.0), (35.0, 160.0), false, 0.85),
     ("metal", (0.05, 0.8), (120.0, 255.0), true, 0.5),
     ("polished", (0.0, 0.35), (30.0, 240.0), false, 1.0),
+    ("foliage", (0.45, 0.95), (25.0, 140.0), false, 0.8),
 ];
 
 pub fn known_kinds() -> Vec<&'static str> {
