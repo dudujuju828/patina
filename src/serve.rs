@@ -96,7 +96,7 @@ fn call(name: &str, args: &Json, cache: &mut Cache) -> Result<(Vec<Json>, bool),
     let n = |k: &str| args.get(k).and_then(|v| v.num());
     let b = |k: &str| args.get(k).and_then(|v| v.bool());
     match name {
-        "patina_spec" => Ok((vec![text_content(format!("{}\nRecipes (written in Patina):\n{}", engine::SPEC, engine::PRELUDE))], false)),
+        "patina_spec" => Ok((vec![text_content(format!("{}\nRecipes (written in Patina):\n{}", engine::spec(), engine::PRELUDE))], false)),
         "patina_check" | "patina_bake" => {
             let bake = name == "patina_bake";
             let src = s("script").ok_or("'script' is required")?;

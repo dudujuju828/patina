@@ -38,19 +38,56 @@ pub struct Report {
 
 /// Expected ranges per material kind: (kind, roughness lo..hi, mean albedo luminance lo..hi in sRGB
 /// 0..255, metal expected, max saturation). Roughly what scanned material libraries show.
+/// Per kind: (name, mean roughness band, mean brightness band in sRGB 0..255, metal, top-1% saturation cap).
+/// Measured kinds come from 2,799 CC0 scans (ambientCG and Poly Haven), written by
+/// tools/measure_scans.py: the 5th..95th percentile of mean roughness and brightness across a kind's
+/// scans and the 90th percentile of its top-1% saturation, so nine in ten real scans pass. See
+/// docs/measured_ranges.md.
 const KINDS: &[(&str, (f32, f32), (f32, f32), bool, f32)] = &[
-    ("stone", (0.55, 1.0), (45.0, 200.0), false, 0.45),
-    ("moss", (0.8, 1.0), (30.0, 150.0), false, 0.85),
-    ("bark", (0.7, 1.0), (25.0, 140.0), false, 0.6),
-    ("plaster", (0.75, 1.0), (100.0, 240.0), false, 0.35),
-    ("matte", (0.75, 1.0), (30.0, 240.0), false, 1.0),
-    ("wood", (0.4, 0.9), (40.0, 200.0), false, 0.8),
-    ("rust", (0.7, 1.0), (35.0, 160.0), false, 0.85),
-    ("metal", (0.05, 0.8), (120.0, 255.0), true, 0.5),
-    ("polished", (0.0, 0.35), (30.0, 240.0), false, 1.0),
-    ("foliage", (0.45, 0.95), (25.0, 140.0), false, 0.8),
-    ("scale", (0.35, 0.85), (20.0, 110.0), false, 0.3),
+    ("stone", (0.40, 0.90), (55.0, 170.0), false, 0.65),    // 167 scans
+    ("moss", (0.8, 1.0), (30.0, 150.0), false, 0.85),       // hand-set: 4 scans
+    ("bark", (0.50, 1.00), (60.0, 160.0), false, 0.70),     // 39 scans
+    ("plaster", (0.50, 1.00), (100.0, 215.0), false, 0.55), // 32 scans
+    ("matte", (0.75, 1.0), (30.0, 240.0), false, 1.0),      // generic
+    ("wood", (0.35, 0.90), (35.0, 165.0), false, 0.85),     // 232 scans
+    ("rust", (0.50, 0.95), (45.0, 125.0), false, 0.95),     // 21 scans
+    // Roughness and saturation from 107 scans. Brightness stays physical: every bare metal reflects
+    // over half the light (sRGB about 180 up); scans go lower only where dirt and oxide are still
+    // marked as metal, and 120 already allows for some.
+    ("metal", (0.05, 0.65), (120.0, 255.0), true, 0.65),
+    ("polished", (0.0, 0.35), (30.0, 240.0), false, 1.0),   // generic
+    ("foliage", (0.45, 0.95), (25.0, 140.0), false, 0.8),   // hand-set: 13 scans
+    ("scale", (0.35, 0.85), (20.0, 110.0), false, 0.3),     // hand-set: oxide scale on forged iron
+    ("brick", (0.50, 0.95), (65.0, 170.0), false, 0.75),    // 199 scans
+    ("concrete", (0.50, 0.95), (60.0, 180.0), false, 0.55), // 144 scans
+    ("ground", (0.45, 0.95), (70.0, 190.0), false, 0.75),   // 167 scans (soil, mud, forest floor)
+    ("fabric", (0.40, 0.90), (25.0, 215.0), false, 0.95),   // 170 scans (cloth, carpet, leather)
+    ("asphalt", (0.50, 0.95), (55.0, 135.0), false, 0.55),  // 93 scans
+    ("snow", (0.35, 0.95), (125.0, 240.0), false, 0.35),    // 31 scans
 ];
+
+/// The spec's lines on kinds: each kind's roughness and mean-brightness band, wrapped to fit.
+pub fn kinds_text() -> String {
+    let fmt = |x: f32| {
+        let s = format!("{x:.2}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s.is_empty() { "0".to_string() } else { s.strip_prefix('0').filter(|t| !t.is_empty()).unwrap_or(s).to_string() }
+    };
+    let mut out = String::from("  kind enables range checks (roughness, mean brightness 0..255; measured from CC0 scans, see\n  docs/measured_ranges.md):");
+    let mut line = out.len() - out.rfind('\n').unwrap_or(0);
+    for (k, (rlo, rhi), (llo, lhi), metal, _) in KINDS {
+        let item = format!(" {k}{} {}-{} {:.0}-{:.0},", if *metal { " (metallic)" } else { "" }, fmt(*rlo), fmt(*rhi), llo, lhi);
+        if line + item.len() > 110 {
+            out += "\n ";
+            line = 1;
+        }
+        out += &item;
+        line += item.len();
+    }
+    out.pop();
+    out.push('\n');
+    out
+}
 
 pub fn known_kinds() -> Vec<&'static str> {
     KINDS.iter().map(|k| k.0).collect()
@@ -238,38 +275,48 @@ pub fn build(m: &Material, n: usize, layers: &[LayerLog]) -> Report {
     let hs = stats(&m.height);
     let height_range = hs.p99 - hs.p01;
 
-    // Non-metal albedo should sit roughly in sRGB 30..240: darker than charcoal or brighter than fresh
-    // snow is not a real surface colour (lighting belongs to the renderer, not the texture).
-    let (nonmetal, ok) = crate::par::reduce(
+    // Non-metal albedo: 98% of 2,606 real non-metal scans keep 90% of their pixels within sRGB 15..245,
+    // so outside that is shading painted in (lighting belongs to the renderer); 94% keep within
+    // 30..240, and outside that is rare but real (black rubber, leather, white porcelain, snow).
+    let (nonmetal, ok, ok_wide) = crate::par::reduce(
         g.len(),
         16384,
         |a, b| {
-            let (mut nm, mut ok) = (0usize, 0usize);
+            let (mut nm, mut ok, mut wide) = (0usize, 0usize, 0usize);
             for i in a..b {
                 let k = g.idx(i);
                 if m.metal[k] < 0.5 {
                     nm += 1;
                     ok += usize::from((30.0..=240.0).contains(&lums[k]));
+                    wide += usize::from((15.0..=245.0).contains(&lums[k]));
                 }
             }
-            (nm, ok)
+            (nm, ok, wide)
         },
-        |p, q| (p.0 + q.0, p.1 + q.1),
-        (0, 0),
+        |p, q| (p.0 + q.0, p.1 + q.1, p.2 + q.2),
+        (0, 0, 0),
     );
     let valid_albedo = if nonmetal == 0 { 1.0 } else { ok as f32 / nonmetal as f32 };
     let bad = 1.0 - valid_albedo;
-    if bad > 0.10 {
+    let bad_wide = if nonmetal == 0 { 0.0 } else { 1.0 - ok_wide as f32 / nonmetal as f32 };
+    if bad_wide > 0.10 {
         diags.push(Diag {
             sev: Severity::Error,
             code: "albedo_range",
             msg: format!(
-                "{:.0}% of non-metal colour is outside sRGB 30..240 (too dark or too bright to be a real surface); brighten the darkest ramp stop or darken the brightest",
+                "{:.0}% of non-metal colour is outside sRGB 15..245, which 98% of real scanned materials stay within (shading painted into the colour?); brighten the darkest ramp stop or darken the brightest",
+                bad_wide * 100.0
+            ),
+        });
+    } else if bad > 0.10 {
+        diags.push(Diag {
+            sev: Severity::Warn,
+            code: "albedo_range",
+            msg: format!(
+                "{:.0}% of non-metal colour is outside sRGB 30..240, darker or brighter than 94% of real scanned materials (fine for black rubber, leather, white porcelain or snow)",
                 bad * 100.0
             ),
         });
-    } else if bad > 0.01 {
-        diags.push(Diag { sev: Severity::Warn, code: "albedo_range", msg: format!("{:.1}% of non-metal colour is outside sRGB 30..240", bad * 100.0) });
     }
 
     if metal_partial > 0.25 {

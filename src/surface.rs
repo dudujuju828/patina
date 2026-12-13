@@ -106,6 +106,17 @@ pub enum Mask {
     Cover(Arc<Mask>, f32, f32),
 }
 
+/// cover()'s edge softness on a part: `soft` in the mask's own units, narrowed for a mask whose
+/// values span less than 0..1 (so a faint mask still covers about the share asked for). `vals` must
+/// be the part's values; they are reordered.
+pub fn cover_soft(vals: &mut [f32], soft: f32) -> f32 {
+    if vals.len() < 2 {
+        return soft;
+    }
+    let spread = quantile_for(vals, 0.05) - quantile_for(vals, 0.95);
+    (soft * spread.clamp(0.0, 1.0)).max(soft * 0.02)
+}
+
 /// Where a cover() node stands among a shader's covers: its address, used as a key while applying.
 pub fn key(m: &Mask) -> usize {
     m as *const Mask as usize
@@ -124,8 +135,8 @@ pub fn quantile_for(v: &mut [f32], share: f32) -> f32 {
 pub trait Point {
     fn word(&self, w: Word, param: f32, seed: u32) -> f32;
     fn tile(&self, f: &Field) -> f32;
-    /// The threshold worked out on this part for the cover() node with this key.
-    fn cover(&self, _key: usize) -> Option<f32> {
+    /// The threshold and edge softness worked out on this part for the cover() node with this key.
+    fn cover(&self, _key: usize) -> Option<(f32, f32)> {
         None
     }
 }
@@ -144,8 +155,8 @@ impl Mask {
                 let (x, y) = (a.at(p), b.at(p));
                 x + (y - x) * t.at(p)
             }
-            Mask::Cover(a, _, soft) => match p.cover(key(self)) {
-                Some(t) => MapOp::Threshold(t, *soft).apply(a.at(p)),
+            Mask::Cover(a, ..) => match p.cover(key(self)) {
+                Some((t, soft)) => MapOp::Threshold(t, soft).apply(a.at(p)),
                 None => 0.0,
             },
         }
@@ -182,8 +193,10 @@ impl Mask {
                     return Arc::new(vec![0.0; n * n]);
                 }
                 let x = a.on_tile(n);
-                let t = quantile_for(&mut x.to_vec(), *share);
-                Arc::new(crate::par::map(n * n, |k| MapOp::Threshold(t, *soft).apply(x[k])))
+                let mut v = x.to_vec();
+                let t = quantile_for(&mut v, *share);
+                let s = cover_soft(&mut v, *soft);
+                Arc::new(crate::par::map(n * n, |k| MapOp::Threshold(t, s).apply(x[k])))
             }
         }
     }

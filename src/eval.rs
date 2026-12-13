@@ -155,6 +155,8 @@ pub const BUILTINS: &[(&str, &[&str])] = &[
     ("voronoi", &["scale", "seed", "jitter", "sx", "sy"]),
     ("cracks", &["scale", "width", "seed", "jitter", "sx", "sy"]),
     ("stripes", &["freq", "dir"]),
+    ("bricks", &["rows", "per_row", "mortar", "seed"]),
+    ("brick_tone", &["rows", "per_row", "seed"]),
     ("gradient", &["dir"]),
     ("invert", &["f"]),
     ("remap", &["f", "lo", "hi"]),
@@ -574,6 +576,21 @@ impl Ctx {
                 let fr = num(0, 8.0)?.round().clamp(1.0, 4096.0) as i32;
                 let along_y = dir_y(&a[1], "x")?;
                 Value::Field(Arc::new(noise::par_fill(n, |u, v| noise::stripes(u, v, fr, along_y))))
+            }
+            "bricks" | "brick_tone" => {
+                let rows = num(0, 14.0)?.round().clamp(2.0, 2048.0) as i32;
+                let rows = rows + rows % 2;
+                let per_row = num(1, 4.0)?.round().clamp(1.0, 2048.0) as i32;
+                let joints = name == "bricks";
+                let (mortar, seed) = if joints { (num(2, 0.12)?.clamp(0.0, 0.9), num(3, 0.0)? as u32) } else { (0.0, num(2, 0.0)? as u32) };
+                Value::Field(Arc::new(noise::par_fill(n, |u, v| {
+                    let (j, t) = noise::bricks(u, v, rows, per_row, mortar, seed);
+                    if joints {
+                        j
+                    } else {
+                        t
+                    }
+                })))
             }
             "gradient" => {
                 let along_y = dir_y(&a[0], "y")?;

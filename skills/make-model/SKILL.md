@@ -93,7 +93,7 @@ Fix and re-run until it is right. Shape problems are cheaper to fix now than aft
 1. `patina inspect model.glb`: the part names to map, each part's size and height, and whether it
    has UVs. Every part you want textured must say "has UVs".
 2. Write one `.pat` per material, starting from the prelude recipes (`stone`, `moss`, `bark`,
-   `wood`, `plaster`, `iron`, `black_iron`, `rust`, `leaves`). Set `kind` (recipes do) so the range
+   `wood`, `plaster`, `iron`, `black_iron`, `rust`, `leaves`, `brick`). Set `kind` (recipes do) so the range
    checks apply.
 3. Place weathering with surface words, not by hand: `up()`, `edge(w)`, `crevice(w)`,
    `near_ground(h)`, `sheltered(d)`, `piece(seed)`. Multiply by a `noise(...)` so it breaks into
@@ -104,6 +104,11 @@ Fix and re-run until it is right. Shape problems are cheaper to fix now than aft
    settle = (up() + crevice(0.05) * 0.8 + near_ground(0.3) * 0.6) * (0.4 + noise(5, octaves=3, seed=9) * 0.6)
    out = rock | layer(moss(), cover(settle, 0.25)) | wet(near_ground(0.25) * 0.5)
    ```
+
+   `edge` and `crevice` find rounded and smooth-shaded folds too, and where separate parts touch
+   (a post on a slab), but fainter than a sharp edge: give them a `cover()`.
+   The `apply` report repeats each material's range warnings (roughness, brightness, saturation,
+   metal for its kind); fix those as you would a coverage miss.
 
    For wood, planks or anything with a grain, put `project = "pieces"` at the top so the grain runs
    along every separate piece (it applies to the whole script); `piece(seed)` gives each piece its own

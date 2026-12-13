@@ -2,6 +2,28 @@
 
 Progress against [ideal.md](ideal.md). Newest first.
 
+## 0.8.0 — measured ranges, rounded edges (13 December 2026)
+
+- [x] **Kind ranges measured from 2,799 CC0 scans** (ambientCG and Poly Haven), measured the way
+      Patina measures its own materials: [measured_ranges.md](measured_ranges.md). Stone, wood,
+      bark, plaster, rust and metal roughness moved to the measured bands (stone's saturation cap of 0.45
+      failed nearly half of real stone); six new kinds (`brick`, `concrete`, `ground`, `fabric`,
+      `asphalt`, `snow`). The overall brightness rule now refuses only colour outside sRGB 15..245
+      (98% of real scans pass; the old 30..240 refused 5.6% of them) and warns outside 30..240.
+- [x] **`edge()` and `crevice()` on rounded and smooth meshes.** Rays cast at the word's own width find
+      folds that have no sharp edge, and the crease where two separate parts meet; sharp edges still come
+      exactly from the mesh. The rays are cast once per model (about 0.3 s on a 28-piece crate) and kept
+      with the model's other maps.
+- [x] **`cover()` hits its share on faint masks**: its soft edge now scales with the spread of the mask's
+      values on the part, so a mask spanning 0..0.05 covers 15% when asked for 15% (it covered 44%).
+- [x] **The `apply` report repeats each material's range warnings** (roughness, brightness, saturation,
+      metal for its kind), so an agent texturing a model sees what `check` would say.
+- [x] **Bricks**: `bricks()` (mortar joints of a running bond), `brick_tone()` (one tone per brick) and a
+      `brick()` recipe in metres (75 mm courses, 225 mm bricks), checked against the measured brick band.
+- `patina spec` writes its kind ranges from the table the checks use, so the two cannot drift apart.
+
+![A steel block with rounded edges on a slab: rust along the rounded edges and a ring where it meets the slab.](images/rounded_edges.png)
+
 ## 0.7.0 — baked occlusion, and a direction (13 December 2026)
 
 - [x] **Baked ambient occlusion** in each ORM texture's red channel, with glTF's `occlusionTexture`
@@ -181,14 +203,13 @@ about 0.25 s.
 
 Ranked from the [December 2026 research survey](research/procedural_texturing_2026.md):
 
-1. **Measured kind ranges** from CC0 scans (MatSynth, ambientCG, Poly Haven): albedo, roughness and
-   height spread per category, replacing the hand-set bands (the dark floor of sRGB 30 is below every
-   published reference). The same set becomes the target set for 2 and 5.
+1. ~~Measured kind ranges~~ (0.8.0, from ambientCG and Poly Haven). Still to do: height spread per
+   kind, more moss and foliage scans, and the same set as the targets for 2 and 5.
 2. **Let Patina solve the numbers**: grow `cover()` into fitting verbs that search seeds, scales,
    colours and levels to hit stated statistics or a reference, scored by several measures at once.
-3. **Edges and crevices on smooth meshes** (curvature, not only sharp feature edges), for dense
-   meshes from generators. (Baked occlusion, the other half, shipped in 0.7.0.)
-4. **Previews and statistics per step** over MCP, and the material checks in the `apply` report.
+3. ~~Edges and crevices on smooth meshes~~ (0.8.0, by rays) and baked occlusion (0.7.0).
+4. **Previews and statistics per step** over MCP. (The material checks in the `apply` report shipped
+   in 0.8.0.)
 5. **PatinaBench**: a published harness on CC0 targets (matching, placement, edit success, attempts).
 6. **Vocabulary**: bricks, tiles, planks, weave, scatter, streaks and drips that follow gravity;
    granite, concrete, chipped paint, fabric recipes, written as retrievable worked examples.

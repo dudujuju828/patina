@@ -127,7 +127,8 @@ impl ApplyResult {
             s += &format!("- unchanged (no --map matched): {}\n", self.unmatched.join(", "));
         }
         if self.ao > 0.0 {
-            s += &format!("- ambient occlusion baked into each part's ORM texture, seeing {} m (--ao M to change, --no-ao for none)\n", self.ao);
+            let into = if self.wrote { "baked into each part's ORM texture" } else { "in the preview (and the ORM texture when written)" };
+            s += &format!("- ambient occlusion {into}, seeing {} m (--ao M to change, --no-ao for none)\n", self.ao);
         }
         if let Some(p) = &self.picture_path {
             s += &format!("- picture {}: the model alone, one view, plain background\n", p.display().to_string().replace('\\', "/"));
@@ -249,6 +250,8 @@ struct Shader {
     words: Vec<Word>,
     /// Distances sheltered() is asked for.
     shelter: Vec<f32>,
+    /// edge() (true) and crevice() (false) widths asked for: each gets a ray-measured fold map.
+    folds: Vec<(bool, f32)>,
     /// cover() nodes, inner first: (key, inner mask, share).
     covers: Vec<(usize, Arc<crate::surface::Mask>, f32)>,
     tile: f32,
@@ -302,9 +305,16 @@ impl Shader {
         let mut uses = Vec::new();
         tree.uses(&mut uses);
         let shelter = uses.iter().filter(|u| u.0 == Word::Sheltered).map(|u| u.1).collect();
+        let mut folds: Vec<(bool, f32)> = Vec::new();
+        for u in uses.iter().filter(|u| matches!(u.0, Word::Edge | Word::Crevice)) {
+            let f = (u.0 == Word::Edge, u.1);
+            if !folds.contains(&f) {
+                folds.push(f);
+            }
+        }
         let mut covers = Vec::new();
         tree.covers(&mut covers);
-        Shader { label: label.to_string(), leaves, root, slots, words, shelter, covers, tile: ev.tile, pieces: ev.project == "pieces", flat: ev.mat.clone() }
+        Shader { label: label.to_string(), leaves, root, slots, words, shelter, folds, covers, tile: ev.tile, pieces: ev.project == "pieces", flat: ev.mat.clone() }
     }
 }
 
@@ -331,11 +341,11 @@ struct Texel<'a> {
     o: usize,
     geo: &'a Geo,
     /// Thresholds of the shader's cover() nodes on this part, set inner first.
-    covers: &'a [(usize, std::sync::OnceLock<f32>)],
+    covers: &'a [(usize, std::sync::OnceLock<(f32, f32)>)],
 }
 
 impl Point for Texel<'_> {
-    fn cover(&self, key: usize) -> Option<f32> {
+    fn cover(&self, key: usize) -> Option<(f32, f32)> {
         self.covers.iter().find(|c| c.0 == key).and_then(|c| c.1.get().copied())
     }
 
@@ -369,11 +379,10 @@ impl Point for Texel<'_> {
                         d = d.min(seg_dist(self.wp, f.0, f.1));
                     }
                 }
-                if d == f32::MAX {
-                    0.0
-                } else {
-                    smooth_fall(d)
-                }
+                let sharp = if d == f32::MAX { 0.0 } else { smooth_fall(d) };
+                // Rounded and finely divided folds have no sharp feature edges: the rays find them.
+                let rays = self.geo.folds.iter().find(|m| m.0 == want_convex && m.1 == param.to_bits()).map_or(0.0, |m| m.2[self.o]);
+                sharp.max(rays)
             }
         }
     }
@@ -549,6 +558,8 @@ struct Geo {
     tri_feat: Vec<u32>,
     /// sheltered() per texel, for each distance asked for (distance bits, values).
     shelter: Vec<(u32, Arc<Vec<f32>>)>,
+    /// edge()/crevice() measured by rays, for each width asked for: (convex, width bits, values).
+    folds: Vec<(bool, u32, Arc<Vec<f32>>)>,
 }
 
 /// Eigenvectors of a symmetric 3x3 matrix (Jacobi), sorted by eigenvalue, largest first.
@@ -731,7 +742,7 @@ fn build_geo(p: &[[f32; 3]], idx: &[u32], ymin: f32, want_frames: bool, want_fea
     } else {
         tri_feat_start = vec![0; tris + 1];
     }
-    Geo { ymin, piece_of_tri, frames, feats, tri_feat_start, tri_feat, shelter: Vec::new() }
+    Geo { ymin, piece_of_tri, frames, feats, tri_feat_start, tri_feat, shelter: Vec::new(), folds: Vec::new() }
 }
 
 struct Baked {
@@ -803,13 +814,48 @@ fn shelter_at(bvh: &crate::bvh::Bvh, dirs: &[[f32; 3]], p: [f32; 3], n: [f32; 3]
     blocked / dirs.len() as f32
 }
 
+/// How sharply the surface folds within `dist` metres of a point: for an outside edge (`inward`),
+/// rays cast into the solid soon hit a face turned away from this one; for an inside corner, rays
+/// cast outward do. Faces parallel to this one (a board's back, a roof overhead) do not count, so
+/// thin parts and shelters are not folds. 0 on open flat or gently curved surface, 1 at a sharp fold.
+fn fold_at(bvh: &crate::bvh::Bvh, dirs: &[[f32; 3]], p: [f32; 3], n: [f32; 3], dist: f32, spin: f32, inward: bool) -> f32 {
+    let s = if inward { n.map(|x| -x) } else { n };
+    let a = if s[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let t0 = norm(cross(s, a));
+    let b0 = cross(s, t0);
+    let (cs, sn) = (spin.cos(), spin.sin());
+    let t = [t0[0] * cs + b0[0] * sn, t0[1] * cs + b0[1] * sn, t0[2] * cs + b0[2] * sn];
+    let b = cross(s, t);
+    let eps = (dist * 0.002).max(2e-4);
+    let o = [p[0] + s[0] * eps, p[1] + s[1] * eps, p[2] + s[2] * eps];
+    let mut fold = 0.0;
+    for d in dirs {
+        let w = [t[0] * d[0] + b[0] * d[1] + s[0] * d[2], t[1] * d[0] + b[1] * d[1] + s[1] * d[2], t[2] * d[0] + b[2] * d[1] + s[2] * d[2]];
+        if let Some((h, hn)) = bvh.hit_normal(o, w, dist) {
+            let f = ((h / dist - 0.5) * 2.0).clamp(0.0, 1.0);
+            fold += (1.0 - dot(hn, n).abs()) * (1.0 - f * f * (3.0 - 2.0 * f));
+        }
+    }
+    // Right on a right-angled fold about half the rays meet the other face.
+    (2.0 * fold / dirs.len() as f32).min(1.0)
+}
+
 /// sheltered() for every covered texel: rays cast on a sparse grid of texels, then filled in from
 /// the nearest grid samples that lie close by on the surface and face the same way (so values never
 /// leak across UV seams); texels with no such sample cast their own rays.
+type RayFn = dyn Fn(&crate::bvh::Bvh, &[[f32; 3]], [f32; 3], [f32; 3], f32, f32) -> f32 + Sync;
+
 fn shelter_map(r: usize, covered: &[bool], geom: &(dyn Fn(usize) -> ([f32; 3], [f32; 3]) + Sync), bvh: &crate::bvh::Bvh, dist: f32) -> Vec<f32> {
-    let dirs = hemisphere(32);
+    ray_map(r, covered, geom, bvh, dist, &shelter_at, 8.0, 32)
+}
+
+/// A per-texel map of `at` (rays against the model): cast on a sparse grid of texels and blended.
+/// Samples are about dist/`per` apart on the surface, each casting `rays` rays.
+#[allow(clippy::too_many_arguments)]
+fn ray_map(r: usize, covered: &[bool], geom: &(dyn Fn(usize) -> ([f32; 3], [f32; 3]) + Sync), bvh: &crate::bvh::Bvh, dist: f32, at: &RayFn, per: f32, rays: usize) -> Vec<f32> {
+    let dirs = hemisphere(rays);
     let spin = |o: usize| (crate::eval::mix(55, o as u64) >> 40) as f32 / (1u64 << 24) as f32 * std::f32::consts::TAU;
-    // Space the ray samples about dist/8 apart on the surface: measure how long a texel is there
+    // Space the ray samples about dist/per apart on the surface: measure how long a texel is there
     // (median over neighbouring covered texels), and pick the block size from that.
     let mut lens: Vec<f32> = (0..r * r)
         .step_by((r * r / 4000).max(1))
@@ -824,7 +870,7 @@ fn shelter_map(r: usize, covered: &[bool], geom: &(dyn Fn(usize) -> ([f32; 3], [
         .collect();
     lens.sort_by(f32::total_cmp);
     let texel = lens.get(lens.len() / 2).copied().unwrap_or(dist);
-    let k = ((dist / 8.0 / texel).round() as usize).clamp(1, 32);
+    let k = ((dist / per / texel).round() as usize).clamp(1, 32);
     let gw = r.div_ceil(k);
     // One sample per k×k block that has any covered texel: the covered texel nearest the block's centre,
     // so thin UV islands still get samples.
@@ -846,7 +892,7 @@ fn shelter_map(r: usize, covered: &[bool], geom: &(dyn Fn(usize) -> ([f32; 3], [
         }
         let (_, o) = best?;
         let (p, n) = geom(o);
-        Some((shelter_at(bvh, &dirs, p, n, dist, spin(o)), p, n))
+        Some((at(bvh, &dirs, p, n, dist, spin(o)), p, n))
     });
     if k == 1 {
         return (0..r * r).map(|o| samples[o].map_or(0.0, |s| s.0)).collect();
@@ -878,7 +924,7 @@ fn shelter_map(r: usize, covered: &[bool], geom: &(dyn Fn(usize) -> ([f32; 3], [
             sum / wsum
         } else {
             fallbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            shelter_at(bvh, &dirs, p, n, dist, spin(o))
+            at(bvh, &dirs, p, n, dist, spin(o))
         }
     });
     if std::env::var("PATINA_TIMING").is_ok() {
@@ -890,6 +936,11 @@ fn shelter_map(r: usize, covered: &[bool], geom: &(dyn Fn(usize) -> ([f32; 3], [
         );
     }
     out
+}
+
+/// The key of a fold map (edge or crevice by rays).
+fn fold_key(part_key: u64, r: usize, convex: bool, width: f32) -> u64 {
+    map_key(crate::eval::mix(part_key, if convex { 0xED6E } else { 0xC2E7 }), r, width)
 }
 
 /// The key of a model map (see `Cache::model_map`): the part's key, the bake size and the parameter.
@@ -1098,7 +1149,7 @@ fn bake(
     let mut fresh = Vec::new();
     let mut geo = build_geo(&p, &idx, ymin, sh.pieces, want_feats);
     let mut ao_map: Option<Arc<Vec<f32>>> = None;
-    if let (Some(bvh), true) = (scene, !sh.shelter.is_empty() || ao > 0.0) {
+    if let (Some(bvh), true) = (scene, !sh.shelter.is_empty() || !sh.folds.is_empty() || ao > 0.0) {
         let covered: Vec<bool> = texel_tri.iter().map(|&t| t != u32::MAX).collect();
         let geom = |o: usize| {
             let t = texel_tri[o] as usize;
@@ -1130,6 +1181,21 @@ fn bake(
                 geo.shelter.push((d.to_bits(), m));
             }
         }
+        for &(convex, w) in &sh.folds {
+            let key = fold_key(part_key, r, convex, w);
+            let m = match known.get(&key) {
+                Some(m) => m.clone(),
+                None => {
+                    let at = move |b: &crate::bvh::Bvh, dirs: &[[f32; 3]], p: [f32; 3], n: [f32; 3], d: f32, spin: f32| fold_at(b, dirs, p, n, d, spin, convex);
+                    // Sharp edges come exactly from the mesh; the rays only add rounded folds, which
+                    // a coarser, lighter sampling finds.
+                    let m = Arc::new(ray_map(r, &covered, &geom, bvh, w, &at, 3.0, 32));
+                    fresh.push((key, m.clone()));
+                    m
+                }
+            };
+            geo.folds.push((convex, w.to_bits(), m));
+        }
     }
     let geo_ms = t_g.elapsed().as_secs_f64() * 1000.0;
 
@@ -1145,7 +1211,7 @@ fn bake(
     let mp = Ptr(masks.as_mut_ptr());
     let s = sh.leaves.first().map_or(1, |l| l.s);
     let tile = sh.tile;
-    let covers: Vec<(usize, std::sync::OnceLock<f32>)> = sh.covers.iter().map(|c| (c.0, std::sync::OnceLock::new())).collect();
+    let covers: Vec<(usize, std::sync::OnceLock<(f32, f32)>)> = sh.covers.iter().map(|c| (c.0, std::sync::OnceLock::new())).collect();
     // Everything a texel's shading needs, from its triangle and barycentrics.
     let (geo_r, cov_r) = (&geo, &covers);
     let (p, n, tan, idx, texel_tri, texel_bary) = (&p, &n, &tan, &idx, &texel_tri, &texel_bary);
@@ -1187,13 +1253,12 @@ fn bake(
         let mut vals: Vec<f32> = par::map(r * r, |o| texel_at(o).map_or(f32::NAN, |(tx, ..)| inner.at(&tx))).into_iter().filter(|v| !v.is_nan()).collect();
         let mut t = crate::surface::quantile_for(&mut vals, *share);
         let lo = vals.iter().copied().fold(f32::MAX, f32::min);
+        let soft = find_cover(&sh.root, *key).unwrap_or(0.05);
+        let mut soft_here = crate::surface::cover_soft(&mut vals, soft);
         if t <= lo && *share < 1.0 {
             // The mask is flat (all at its lowest value) over more of the part than `share` leaves
             // uncovered: cover only what rises above it, and say so.
-            let soft = match find_cover(&sh.root, *key) {
-                Some(s) => s,
-                None => 0.05,
-            };
+            soft_here = soft;
             t = lo + soft;
             let above = vals.iter().filter(|&&v| v > lo).count() as f32 / vals.len().max(1) as f32;
             notes.push(format!(
@@ -1201,7 +1266,7 @@ fn bake(
                 above * 100.0
             ));
         }
-        let _ = covers[i].1.set(t);
+        let _ = covers[i].1.set((t, soft_here));
     }
     let sums = par::reduce(
         r,
@@ -1569,6 +1634,11 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
         if job.strict && rep.has_errors() {
             return Err(format!("{} was refused by the strict checks, so nothing was written:\n{}", m.label, rep.text()));
         }
+        // The material's own range checks (its kind's roughness, brightness, saturation, metal), so an
+        // apply says what a check would.
+        for d in rep.diags.iter().filter(|d| d.sev == report::Severity::Warn) {
+            warnings.push(format!("{}: {}", m.label, d.msg));
+        }
         let t_sh = Instant::now();
         evs.push(Shader::new(&ev, &m.label, size));
         if std::env::var("PATINA_TIMING").is_ok() {
@@ -1606,7 +1676,7 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
     };
     // Occlusion rays see the whole model (every node, matched or not), built only if a script asks.
     let t_scene = Instant::now();
-    let scene = if ao > 0.0 || evs.iter().any(|e| !e.shelter.is_empty()) {
+    let scene = if ao > 0.0 || evs.iter().any(|e| !e.shelter.is_empty() || !e.folds.is_empty()) {
         let mut tris = Vec::new();
         for (_, mi, world) in &instances {
             for prim in meshes.get(*mi).and_then(|m| m.get("primitives")).map(|p| p.arr().to_vec()).unwrap_or_default() {
@@ -1654,6 +1724,12 @@ pub fn apply(job: &ApplyJob, cache: &mut Cache) -> Result<ApplyResult, String> {
         let ev = evs.iter().find(|e| e.label == job.maps[t.map].label).unwrap();
         for &d in ev.shelter.iter().chain(std::iter::once(&ao).filter(|&&a| a > 0.0)) {
             let k = map_key(pk, job.size, d);
+            if let Some(m) = cache.model_map(k) {
+                known.insert(k, m);
+            }
+        }
+        for &(convex, w) in &ev.folds {
+            let k = fold_key(pk, job.size, convex, w);
             if let Some(m) = cache.model_map(k) {
                 known.insert(k, m);
             }

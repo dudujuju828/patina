@@ -1,0 +1,3 @@
+# The shape for rounded_block.pat (Sculta): a block with rounded edges on a slab.
+Block = box(0.5, 0.5, 0.5, z0=0) | bevel(all, 0.06, segs=6) | smooth(30) | unwrap()
+Base = box(1.2, 1.2, 0.1, z0=-0.1) | unwrap()

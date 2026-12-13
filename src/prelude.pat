@@ -86,3 +86,15 @@ def black_iron(seed=41, dark="#1e1f21", light="#3c3d40") = material(
   height = cells(tile * 14, seed=seed + 1) * 0.5 + noise(tile * 30, octaves=3, seed=seed + 3) * 0.5,
   normal = 0.6,
   kind = "scale")
+
+# Brick wall in running bond: courses `course` metres high, bricks `length` metres long, mortar joints
+# `joint` wide as a share of a course. Each brick gets its own tone; the mortar is recessed and rougher.
+def brick(course=0.075, length=0.225, joint=0.14, seed=31, dark="#7e412e", light="#ad684c", mortar="#a19b90", matte=0.85) = material(
+  color = mix(
+    brick_tone(tile / course, tile / length, seed=seed) * 0.45 + noise(tile / course * 2, octaves=4, seed=seed + 1) * 0.55
+      | ramp(dark, light),
+    noise(tile / course * 4, octaves=3, seed=seed + 2) | ramp("#87817a", mortar),
+    bricks(tile / course, tile / length, joint, seed=seed)),
+  rough = matte + bricks(tile / course, tile / length, joint, seed=seed) * 0.08 - noise(tile / course * 6, octaves=2, seed=seed + 3) * 0.06,
+  height = invert(bricks(tile / course, tile / length, joint, seed=seed)) * 0.75 + noise(tile / course * 3, octaves=4, seed=seed + 4) * 0.25,
+  kind = "brick")

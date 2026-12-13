@@ -12,7 +12,12 @@ use crate::report::{self, Report};
 use crate::{lexer, par, parser, png, render};
 
 pub const PRELUDE: &str = include_str!("prelude.pat");
-pub const SPEC: &str = include_str!("spec.txt");
+const SPEC: &str = include_str!("spec.txt");
+
+/// The language on one screen, with the kinds' ranges written from the table the checks use.
+pub fn spec() -> String {
+    SPEC.replace("{kinds}\n", &crate::report::kinds_text())
+}
 
 pub struct Evaluated {
     pub mat: Arc<Material>,

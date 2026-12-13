@@ -52,9 +52,9 @@ When something is wrong, nothing is written and the exit code is 3:
 
 ```
 $ patina eval examples/mistakes.pat
-REFUSED [eval 2.4ms, check 3.5ms, write 0.0ms] 512px, tile 1m, output 'out'
-ERROR [albedo_range] 13% of non-metal colour is outside sRGB 30..240 (too dark or too bright to be a real surface); brighten the darkest ramp stop or darken the brightest
-ERROR [seam] tile edges don't match (seam score 511.0; 1.0 or less is seamless); a non-repeating pattern such as gradient() was used, so the texture will show lines when it repeats
+REFUSED [eval 9.1ms, check 11.0ms, write 0.0ms] 512px, tile 1m, output 'out'
+ERROR [albedo_range] 53% of non-metal colour is outside sRGB 15..245, which 98% of real scanned materials stay within (shading painted into the colour?); brighten the darkest ramp stop or darken the brightest
+ERROR [seam] tile edges don't match (seam score 262.2; 1.0 or less is seamless); a non-repeating pattern such as gradient() was used, so the texture will show lines when it repeats
 WARN [kind_rough] moss usually has roughness 0.80..1.00; this averages 0.20
 WARN [kind_saturation] moss is rarely this saturated (top 1% saturation 0.92, usual max 0.85)
 nothing written (strict). Fix the ERROR lines, or pass --no-strict to write anyway.
@@ -97,8 +97,8 @@ A script can say where things go in words about the surface, which `patina apply
 | Word | Means |
 |---|---|
 | `up()` | how much the surface faces up (0 on walls and undersides, 1 on flat tops) |
-| `edge(width)` | near convex edges and corners, fading out over `width` metres |
-| `crevice(width)` | in inside corners and folds, where steps meet walls |
+| `edge(width)` | near convex edges and corners, fading out over `width` metres (sharp edges from the mesh, rounded ones by rays at that scale) |
+| `crevice(width)` | in inside corners and folds, where steps meet walls (likewise) |
 | `near_ground(height)` | near the model's lowest point |
 | `piece(seed)` | one random value for each separate piece (each board, each stone) |
 | `sheltered(distance)` | how much of the open sky other surfaces block within `distance` metres: gaps between boards, under ledges, where one solid meets another (rays against the whole model) |
@@ -136,6 +136,12 @@ real coverage on each part, so an agent can aim for "moss on about a third of it
 *`examples/old_bench.pat`: moss by `sheltered(0.08)`, `crevice()` and `near_ground()`. The rays see every
 part of the model, so the leg tops tucked under the seat and the boards' ends against the posts are found
 even though they are separate solids.* 
+
+![A steel block with fully rounded edges on a slab: rust wear along the rounded edges, strongest at the corners, and a rust ring where the block meets the slab.](docs/images/rounded_edges.png)
+
+*`examples/rounded_block.pat`: the block's edges are rounded and smooth-shaded, so the mesh has no
+sharp edges to find. `edge()` and `crevice()` also cast rays at their own width, which find rounded
+folds and the crease where two separate parts meet (the ring at the block's foot).*
 
 ### Against Blender
 
@@ -196,8 +202,8 @@ Measured on a two-part crate (476 triangles, two scripts with `sheltered`, 1024 
 
 | Call | Round trip |
 |---|---|
-| First apply, report and preview | about 500 ms |
-| Change a `cover()` share, apply again | about 270 ms (evaluate 40, bake 110, preview 90) |
+| First apply, report and preview | about 550 ms; about 800 ms when the scripts use `edge`/`crevice` (their rays, cast once per model) |
+| Change a `cover()` share, apply again | about 250 ms (evaluate 40, bake 100, preview 85) |
 | Final apply, writing the model | about 300 ms |
 
 For a person editing by hand, `patina watch file.pat --out DIR` does the same on every save.
@@ -248,9 +254,12 @@ last run did not use when full.
 - **Materials**: `material(color, rough, metal, height, normal, kind)`, `layer(base, top, mask)`,
   `wet(m, amount)`.
 - **Recipes** with sizes in metres: `stone`, `moss(clump=0.03)`, `bark(plate=0.08, along=4)`,
-  `plaster(matte=0.92)`, `iron`, `rust`. Define your own with `def name(param=default) = expr`.
-- **Kinds** turn on range checks: `stone moss bark plaster matte wood rust metal polished`. Layers are
-  checked as their own kind, so rust on iron doesn't fail iron's checks.
+  `plaster(matte=0.92)`, `iron`, `black_iron`, `rust`, `leaves`, `wood(ring=0.04)`,
+  `brick(course=0.075, length=0.225)`. Define your own with `def name(param=default) = expr`.
+- **Kinds** turn on range checks: `stone moss bark plaster matte wood rust metal polished foliage scale brick
+  concrete ground fabric asphalt snow`. Most bands are
+  [measured from 2,799 CC0 scans](docs/measured_ranges.md). Layers are checked as their own kind,
+  so rust on iron doesn't fail iron's checks.
 
 Mistakes get pointed answers: `mos()` → *did you mean 'moss'?*; `moss(clumps=…)` → *did you mean
 'clump'?*; `a * 0.5` on a material → *combine them with layer(base, top, mask) or mix(a, b, t)*.

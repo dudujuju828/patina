@@ -207,6 +207,25 @@ pub fn stripes(u: f32, v: f32, freq: i32, along_y: bool) -> f32 {
     0.5 + 0.5 * (TAU * freq as f32 * t).sin()
 }
 
+/// A running bond of `rows` courses (even, so the half-brick offset tiles) of `per_row` bricks:
+/// (1 on the mortar joints fading to 0 over half a joint, one random tone per brick in 0..1).
+/// `mortar` is the joint's width as a share of a course's height.
+pub fn bricks(u: f32, v: f32, rows: i32, per_row: i32, mortar: f32, seed: u32) -> (f32, f32) {
+    let y = v * rows as f32;
+    let r = (y.floor() as i32).rem_euclid(rows);
+    let fy = y - y.floor();
+    let x = u * per_row as f32 + if r % 2 == 1 { 0.5 } else { 0.0 };
+    let c = (x.floor() as i32).rem_euclid(per_row);
+    let fx = x - x.floor();
+    // Distance to the nearest joint, in course heights.
+    let d = fy.min(1.0 - fy).min(fx.min(1.0 - fx) * rows as f32 / per_row as f32);
+    let half = mortar * 0.5;
+    let t = ((d - half) / (half + 1e-4)).clamp(0.0, 1.0);
+    let joint = 1.0 - t * t * (3.0 - 2.0 * t);
+    let tone = (hash(c, r, seed ^ 0xB71C) >> 8) as f32 / (1u32 << 24) as f32;
+    (joint, tone)
+}
+
 /// Stretch values so the field spans exactly 0..1 (every pattern output does this, so ranges are
 /// predictable).
 pub fn normalize(f: &mut [f32]) {

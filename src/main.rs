@@ -178,7 +178,7 @@ fn run() -> Result<ExitCode, String> {
     par::warm();
     match o.cmd.as_str() {
         "spec" => {
-            print!("{}", engine::SPEC);
+            print!("{}", engine::spec());
             Ok(ExitCode::SUCCESS)
         }
         "prelude" => {
@@ -341,6 +341,9 @@ mod tests {
     fn every_example_evaluates() {
         for entry in std::fs::read_dir("examples").unwrap() {
             let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "pat") {
+                continue;
+            }
             let src = std::fs::read_to_string(&path).unwrap();
             let rep = check(&src);
             let name = path.file_stem().unwrap().to_string_lossy().to_string();

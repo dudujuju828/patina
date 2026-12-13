@@ -27,12 +27,28 @@ impl Bvh {
 
     /// Distance to the nearest triangle hit along `d` (unit) from `o`, if closer than `tmax`.
     pub fn hit(&self, o: [f32; 3], d: [f32; 3], tmax: f32) -> Option<f32> {
+        self.nearest(o, d, tmax).map(|h| h.0)
+    }
+
+    /// The nearest hit's distance and its triangle's unit normal (either side).
+    pub fn hit_normal(&self, o: [f32; 3], d: [f32; 3], tmax: f32) -> Option<(f32, [f32; 3])> {
+        self.nearest(o, d, tmax).map(|(h, i)| {
+            let t = &self.tris[i];
+            let e1 = [t[1][0] - t[0][0], t[1][1] - t[0][1], t[1][2] - t[0][2]];
+            let e2 = [t[2][0] - t[0][0], t[2][1] - t[0][1], t[2][2] - t[0][2]];
+            let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-30);
+            (h, [n[0] / l, n[1] / l, n[2] / l])
+        })
+    }
+
+    fn nearest(&self, o: [f32; 3], d: [f32; 3], tmax: f32) -> Option<(f32, usize)> {
         if self.tris.is_empty() {
             return None;
         }
         let inv = d.map(|x| if x.abs() < 1e-12 { 1e12f32.copysign(x) } else { 1.0 / x });
         let mut best = tmax;
-        let mut found = false;
+        let mut found = None;
         let mut stack = [0u32; 64];
         let mut sp = 1;
         while sp > 0 {
@@ -42,11 +58,11 @@ impl Bvh {
                 continue;
             }
             if node.count > 0 {
-                for t in &self.tris[node.start as usize..(node.start + node.count) as usize] {
-                    if let Some(h) = tri_hit(t, o, d) {
+                for i in node.start as usize..(node.start + node.count) as usize {
+                    if let Some(h) = tri_hit(&self.tris[i], o, d) {
                         if h < best {
                             best = h;
-                            found = true;
+                            found = Some(i);
                         }
                     }
                 }
@@ -56,7 +72,7 @@ impl Bvh {
                 sp += 2;
             }
         }
-        found.then_some(best)
+        found.map(|i| (best, i))
     }
 }
 

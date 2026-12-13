@@ -141,7 +141,10 @@ fn fuzz_no_script_panics_or_hangs() {
     let n: usize = std::env::var("PATINA_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
     let mut bases = Vec::new();
     for e in std::fs::read_dir("examples").unwrap() {
-        bases.push(std::fs::read_to_string(e.unwrap().path()).unwrap());
+        let path = e.unwrap().path();
+        if path.extension().is_some_and(|x| x == "pat") {
+            bases.push(std::fs::read_to_string(path).unwrap());
+        }
     }
     bases.push(engine::PRELUDE.to_string());
     let mut r = Rng(0x9e37_79b9_7f4a_7c15);
