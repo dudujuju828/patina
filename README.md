@@ -319,3 +319,10 @@ The reasoning is written up in [docs/conversation.md](docs/conversation.md) (eve
 here, with the answer and the direction), [docs/ideal.md](docs/ideal.md) (the finished design),
 [docs/benchmarks.md](docs/benchmarks.md) (how to measure it) and [docs/status.md](docs/status.md)
 (what exists and what's next). For agents: [AGENTS.md](AGENTS.md).
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
+
+The reference photograph `examples/pictures/brick_wall_02.jpg` and the scans shown in
+`docs/images/fit_like.jpg` are from [Poly Haven](https://polyhaven.com), which publishes them as CC0.

@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.80"
 description = "An AI-native procedural material language: text in, PBR texture maps and a checkable report out."
 readme = "README.md"
+license = "MIT"
 
 # No dependencies, on purpose: the whole tool builds in seconds and starts instantly.
 [dependencies]
